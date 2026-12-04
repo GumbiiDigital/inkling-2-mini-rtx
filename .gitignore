@@ -1,0 +1,18 @@
+# Secrets & local runtime state
+secret.env
+*.env
+*.key
+*.pid
+*.log
+
+# Large binaries & caches
+cache/
+*.tar.gz
+*.safetensors
+*.bin
+
+# Python & OS
+__pycache__/
+*.pyc
+.venv/
+.DS_Store

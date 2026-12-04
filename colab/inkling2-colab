@@ -1,0 +1,207 @@
+#!/usr/bin/env bash
+# On-demand Colab G4 controller for Inkling-2-Mini-Derisked (TensorFold v3.5, 8 x 256k, max effort).
+# Private access only: localhost:8888 SSH tunnel via official google-colab-cli + TENSORFOLD_API_KEY.
+#
+# Usage:
+#   ./inkling2-colab start     # spin up G4, build/restore v3.5, load weights, open private localhost:8888 tunnel
+#   ./inkling2-colab stop      # close tunnel, tear down G4 VM, verify 0.00/hr CU burn
+#   ./inkling2-colab tunnel    # (re)open local SSH port-forward 127.0.0.1:8888 -> G4:8888
+#   ./inkling2-colab status    # show CU balance/rate, active sessions, tunnel & server health
+#   ./inkling2-colab bench     # run apples-to-apples v3.5 decode (1/2/4/8 streams) + prefill (4k-128k) benchmark
+#   ./inkling2-colab key       # print your private API key & curl example
+set -euo pipefail
+
+BASE_DIR="$(cd "$(dirname "$0")" && pwd)"
+COLAB_BIN="${COLAB_BIN:-$HOME/.local/bin/colab}"
+SESSION="${SESSION:-inkling2}"
+LOCAL_PORT="${LOCAL_PORT:-8888}"
+REMOTE_PORT="${REMOTE_PORT:-8888}"
+SSH_KEY="${SSH_KEY:-$HOME/.ssh/id_ed25519}"
+SECRET_FILE="$BASE_DIR/secret.env"
+CACHE_DIR="$BASE_DIR/cache"
+LOCAL_PREBUILT="$CACHE_DIR/tensorfold-sm120-v3.5.tar.gz"
+TUNNEL_PID_FILE="$BASE_DIR/tunnel.pid"
+REMOTE_SCRIPT="$BASE_DIR/inkling2_mini_colab_g4.sh"
+BENCH_SCRIPT="$BASE_DIR/bench_v35.py"
+
+CONTEXT="${CONTEXT:-262144}"
+PARALLEL="${PARALLEL:-8}"
+MAX_TOKENS="${MAX_TOKENS:-65536}"
+REASONING_EFFORT="${REASONING_EFFORT:-max}"
+
+log() { printf '\033[1;36m[inkling2-colab]\033[0m %s\n' "$*"; }
+die() { printf '\033[1;31m[inkling2-colab] ERROR:\033[0m %s\n' "$*" >&2; exit 1; }
+
+ensure_secret() {
+  mkdir -p "$CACHE_DIR"
+  if [[ ! -f "$SECRET_FILE" ]]; then
+    local key
+    key="tf_$(openssl rand -hex 24)"
+    umask 077
+    printf 'export TENSORFOLD_API_KEY="%s"\n' "$key" > "$SECRET_FILE"
+    chmod 600 "$SECRET_FILE"
+    log "Generated private API key in $SECRET_FILE (chmod 600)"
+  fi
+  # shellcheck disable=SC1090
+  source "$SECRET_FILE"
+}
+
+remote_ssh() {
+  ssh -i "$SSH_KEY" \
+    -o "ProxyCommand=${COLAB_BIN} ssh --proxy-mode -s ${SESSION} -i ${SSH_KEY}" \
+    -o StrictHostKeyChecking=no \
+    -o UserKnownHostsFile=/dev/null \
+    -o LogLevel=ERROR \
+    -o ServerAliveInterval=30 \
+    root@colab "$@"
+}
+
+stop_tunnel() {
+  if [[ -f "$TUNNEL_PID_FILE" ]]; then
+    local pid
+    pid=$(cat "$TUNNEL_PID_FILE")
+    if kill -0 "$pid" 2>/dev/null; then
+      kill "$pid" 2>/dev/null || true
+      sleep 1
+      kill -9 "$pid" 2>/dev/null || true
+    fi
+    rm -f "$TUNNEL_PID_FILE"
+  fi
+}
+
+start_tunnel() {
+  ensure_secret
+  stop_tunnel
+  log "Opening private SSH port-forward: http://127.0.0.1:${LOCAL_PORT} -> G4:127.0.0.1:${REMOTE_PORT}..."
+  local attempt
+  for attempt in 1 2 3 4 5; do
+    stop_tunnel
+    nohup ssh -i "$SSH_KEY" \
+      -N -L "127.0.0.1:${LOCAL_PORT}:127.0.0.1:${REMOTE_PORT}" \
+      -o "ProxyCommand=${COLAB_BIN} ssh --proxy-mode -s ${SESSION} -i ${SSH_KEY}" \
+      -o StrictHostKeyChecking=no \
+      -o UserKnownHostsFile=/dev/null \
+      -o ExitOnForwardFailure=yes \
+      -o ServerAliveInterval=30 \
+      root@colab </dev/null > "$BASE_DIR/tunnel.log" 2>&1 &
+    echo $! > "$TUNNEL_PID_FILE"
+
+    local exited=0
+    for _ in $(seq 1 20); do
+      if curl -sf --max-time 3 -H "Authorization: Bearer ${TENSORFOLD_API_KEY}" "http://127.0.0.1:${LOCAL_PORT}/v1/models" >/dev/null 2>&1; then
+        log "Private endpoint live at http://127.0.0.1:${LOCAL_PORT}/v1 (authenticated with TENSORFOLD_API_KEY)"
+        return 0
+      fi
+      if ! kill -0 "$(cat "$TUNNEL_PID_FILE")" 2>/dev/null; then
+        exited=1
+        break
+      fi
+      sleep 1
+    done
+
+    if [[ "$exited" == "1" ]] && grep -q "HTTP 429" "$BASE_DIR/tunnel.log" 2>/dev/null && [[ "$attempt" -lt 5 ]]; then
+      log "Colab SSH slot still releasing (HTTP 429); retrying in 4s (attempt ${attempt}/5)..."
+      sleep 4
+      continue
+    fi
+    cat "$BASE_DIR/tunnel.log"
+    die "SSH tunnel failed (attempt ${attempt}/5)"
+  done
+}
+
+session_exists() {
+  local out
+  out=$("$COLAB_BIN" status -s "$SESSION" 2>&1 || true)
+  [[ -n "$out" ]] && ! grep -qi "not found" <<<"$out"
+}
+
+cmd_start() {
+  ensure_secret
+  if [[ -f "$TUNNEL_PID_FILE" ]] && kill -0 "$(cat "$TUNNEL_PID_FILE")" 2>/dev/null; then
+    log "Pausing existing SSH tunnel before reconfiguring G4..."
+    stop_tunnel
+    sleep 3
+  fi
+  if ! session_exists; then
+    log "Provisioning Colab G4 runtime (session: $SESSION)..."
+    "$COLAB_BIN" new -s "$SESSION" --gpu G4
+  else
+    log "Reusing active Colab session: $SESSION"
+  fi
+
+  log "Uploading setup script and secret.env to G4..."
+  remote_ssh "mkdir -p /content/inkling2 && chmod 700 /content/inkling2"
+  "$COLAB_BIN" upload -s "$SESSION" "$REMOTE_SCRIPT" /content/inkling2/inkling2_mini_colab_g4.sh
+  "$COLAB_BIN" upload -s "$SESSION" "$SECRET_FILE" /content/inkling2/secret.env
+  remote_ssh "chmod 700 /content/inkling2/inkling2_mini_colab_g4.sh && chmod 600 /content/inkling2/secret.env"
+
+  if [[ -s "$LOCAL_PREBUILT" ]]; then
+    log "Uploading cached TensorFold v3.5 binary bundle ($(du -h "$LOCAL_PREBUILT" | awk '{print $1}'))..."
+    "$COLAB_BIN" upload -s "$SESSION" "$LOCAL_PREBUILT" /content/inkling2/tensorfold-prebuilt.tar.gz
+  fi
+
+  log "Running remote setup + start (DERISKED=1, ${PARALLEL}x${CONTEXT}, MAX_TOKENS=${MAX_TOKENS}, REASONING_EFFORT=${REASONING_EFFORT})..."
+  remote_ssh "DERISKED=1 PARALLEL=${PARALLEL} CONTEXT=${CONTEXT} MAX_TOKENS=${MAX_TOKENS} REASONING_EFFORT=${REASONING_EFFORT} PORT=${REMOTE_PORT} bash /content/inkling2/inkling2_mini_colab_g4.sh all"
+
+  if [[ ! -s "$LOCAL_PREBUILT" ]]; then
+    log "Caching compiled TensorFold v3.5 binary locally on this Mac for ~3s restores next time..."
+    "$COLAB_BIN" download -s "$SESSION" /content/inkling2/tensorfold-prebuilt.tar.gz "$LOCAL_PREBUILT" || true
+  fi
+
+  start_tunnel
+  log "Done! Check CU rate anytime with: $0 status | Stop & release GPU with: $0 stop"
+}
+
+cmd_stop() {
+  stop_tunnel
+  if session_exists; then
+    log "Stopping G4 runtime (session: $SESSION)..."
+    "$COLAB_BIN" stop -s "$SESSION"
+  else
+    log "No active session named '$SESSION'."
+  fi
+  log "Verifying zero CU drain:"
+  "$COLAB_BIN" usage
+}
+
+cmd_status() {
+  ensure_secret
+  "$COLAB_BIN" usage
+  "$COLAB_BIN" sessions || true
+  if [[ -f "$TUNNEL_PID_FILE" ]] && kill -0 "$(cat "$TUNNEL_PID_FILE")" 2>/dev/null; then
+    log "Local tunnel: RUNNING (PID $(cat "$TUNNEL_PID_FILE"), http://127.0.0.1:${LOCAL_PORT})"
+    curl -sf --max-time 5 -H "Authorization: Bearer ${TENSORFOLD_API_KEY}" "http://127.0.0.1:${LOCAL_PORT}/v1/models" && echo || log "Server not answering on local port"
+  else
+    log "Local tunnel: STOPPED"
+  fi
+}
+
+cmd_bench() {
+  ensure_secret
+  python3 "$BENCH_SCRIPT" --url "http://127.0.0.1:${LOCAL_PORT}" --api-key "$TENSORFOLD_API_KEY" "$@"
+}
+
+cmd_key() {
+  ensure_secret
+  cat <<EOF
+Endpoint: http://127.0.0.1:${LOCAL_PORT}/v1
+Model:    Inkling-2-Mini-Derisked
+API Key:  ${TENSORFOLD_API_KEY}
+
+Example curl (uses server default max_tokens=${MAX_TOKENS}, reasoning_effort=${REASONING_EFFORT}):
+  curl -s http://127.0.0.1:${LOCAL_PORT}/v1/chat/completions \\
+    -H "Authorization: Bearer ${TENSORFOLD_API_KEY}" \\
+    -H "Content-Type: application/json" \\
+    -d '{"model":"Inkling-2-Mini-Derisked","messages":[{"role":"user","content":"Hello!"}]}'
+EOF
+}
+
+case "${1:-status}" in
+  start)  cmd_start ;;
+  stop)   cmd_stop ;;
+  tunnel) start_tunnel ;;
+  status) cmd_status ;;
+  bench)  shift; cmd_bench "$@" ;;
+  key)    cmd_key ;;
+  *)      die "Usage: $0 {start|stop|tunnel|status|bench|key}" ;;
+esac

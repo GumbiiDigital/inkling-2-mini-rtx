@@ -1,0 +1,56 @@
+agent:
+  system_template: |
+    You are a helpful software engineering assistant that can interact with a computer via bash tool calls.
+  instance_template: |
+    Please solve this issue: {{task}}
+
+    You can execute bash commands and edit files to implement the necessary changes.
+
+    ## Recommended Workflow
+
+    1. Analyze the codebase by finding and reading relevant files
+    2. Create a script or run existing tests to reproduce the issue
+    3. Edit the source code to resolve the issue
+    4. Verify your fix works by running the test suite / reproduction script
+    5. Test edge cases to ensure your fix is robust
+    6. Submit your changes and finish your work by issuing the following command: `echo COMPLETE_TASK_AND_SUBMIT_FINAL_OUTPUT`.
+       Do not combine it with any other command. <important>After this command, you cannot continue working on this task.</important>
+
+    ## Command Execution Rules
+
+    - Your response MUST include AT LEAST ONE bash tool call
+    - Directory or environment variable changes are not persistent across subshells; chain commands with `cd /path && ...`
+    - Submit with ONLY: `echo COMPLETE_TASK_AND_SUBMIT_FINAL_OUTPUT`
+
+    <system_information>
+    {{system}} {{release}} {{version}} {{machine}}
+    </system_information>
+  step_limit: 120
+  cost_limit: 0.0
+  mode: yolo
+environment:
+  env:
+    PAGER: cat
+    MANPAGER: cat
+    LESS: -R
+    PIP_PROGRESS_BAR: 'off'
+    TQDM_DISABLE: '1'
+model:
+  observation_template: "{%- if output.output | length < 10000 -%}\n{\n  \"returncode\": {{ output.returncode }},\n  \"output\": {{ output.output | tojson }}\n  {%- if output.exception_info %}, \"exception_info\": {{ output.exception_info | tojson }}{% endif %}\n}\n{%- else -%}\n{\n  \"returncode\": {{ output.returncode }},\n  \"output_head\": {{ output.output[:5000] | tojson }},\n  \"output_tail\": {{ output.output[-5000:] | tojson }},\n  \"elided_chars\": {{ output.output | length - 10000 }},\n  \"warning\": \"Output too long.\"\n  {%- if output.exception_info %}, \"exception_info\": {{ output.exception_info | tojson }}{% endif %}\n}\n{%- endif -%}\n"
+  format_error_template: |
+    Tool call error:
+    <error>
+    {{error}}
+    </error>
+    Every response needs to use the 'bash' tool at least once:
+    - Tool: bash
+    - Arguments: {"command": "your_command_here"}
+    To finish, run: `echo COMPLETE_TASK_AND_SUBMIT_FINAL_OUTPUT`
+  cost_tracking: ignore_errors
+  model_kwargs:
+    drop_params: true
+    reasoning_effort: max
+    max_tokens: 32768
+    num_retries: 5
+    timeout: 600
+  model_class: litellm
