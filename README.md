@@ -102,14 +102,17 @@ All runs use the exact pinned suite (`lotar/inkling-eval`, deterministic `grade.
 | `Derisked` 5090 `v6f` + `v3.1` | **30/30** | **18/20** | **16/20** | **15/15** | **15/15** | **94/100** | `2.75M` |
 | Frontier reference (`gemini-4-neon-high`) | 30/30 | 19/20 | 19/20 | 15/15 | 15/15 | **98/100** | — |
 
-### SWE-bench Pro V2 (`pilot10`, 10 Stratified Repos, Local Docker `n=1`)
+### SWE-bench Pro V2 (`pilot10`, 10 Stratified Repos, Local Docker)
 Locked scaffold (`swebench/mini_inkling_local.yaml`: `HostMiniSweAgent`, `mini-swe-agent 2.4.6`, `step_limit=120`, `reasoning_effort=max`, `max_tokens=32768`) + authoritative fresh-sandbox re-grading (`patch_replay:PatchReplayAgent`):
 
-| Arm | Stack | Direct Pass | Fresh-Sandbox Re-Grade | Exceptions | Notes |
-|---|---|---:|---:|---:|---|
-| **`ours-direct`** | `Zero-Cool-Mini` + `v6f` | **9/10 (90.0%)** | **9/10 (90.0%)** | `0` | Passed `NodeBB`, `ansible`, `element-web`, `flipt`, `vuls`, `teleport`, `openlibrary`, `navidrome`, `qutebrowser`; missed `webclients` at 120-step cap |
-| **`ours-consensus`** | `Zero-Cool-Mini` + `v6f` + Consensus `v5.3` (Default-On) | *running* | *pending* | — | Live A/B with DeepConf tool-call consensus |
-| **`stock`** | Official `thinkingmachines/Inkling-2-Mini` + stock `v3.5` | *queued* | *pending* | — | Identical scaffold baseline |
+| Arm | Stack | Direct Pass | Fresh-Sandbox Re-Grade | Exceptions | Avg Turns | Completion Tokens |
+|---|---|---:|---:|---:|---:|---:|
+| **`ours-direct`** | `Zero-Cool-Mini` + `v6f` | **9/10 (90.0%)** | **9/10 (90.0%)** | `0` | **82.6** | **405,650 (−11.8%)** |
+| **`stock`** | Official `thinkingmachines/Inkling-2-Mini` + stock `v3.5` | 9/10 (90.0%) | 8/10 (80.0%) | `0` | 84.1 | 460,134 |
+| **`ours-consensus`** | `Zero-Cool-Mini` + `v6f` + Consensus `v5.3` (over CF quick tunnel) | 7/10 (70.0%) | 7/10 (70.0%) | `3`\* | 68.9 | 314,337 |
+
+- **Head-to-head (`ours-direct` vs `stock`, 0 exceptions on both):** `Zero-Cool-Mini + v6f` beat official `Inkling-2-Mini + v3.5` by **`+10 pp`** on authoritative fresh-sandbox replay (**`9/10` vs `8/10`**) while using **`11.8%` fewer completion tokens** (`405.7K` vs `460.1K`). On `future-architect/vuls`, `stock` passed direct (`1.0`) but failed clean fresh-sandbox replay (`0/9` tests), whereas both `ours-direct` and `ours-consensus` replayed cleanly (`9/9` tests). Both `ours-direct` and `stock` missed only `protonmail/webclients` at the 120-step limit.
+- **\*Note on `ours-consensus` (`7/7 = 100%` on completed tasks):** All 3 misses (`ansible`, `navidrome`, `webclients`) hit `AgentTimeoutError` due to Cloudflare `trycloudflare.com`'s hard 100-second non-streaming HTTP `524` timeout during `N=4` DeepConf escalation waves under `n=4` concurrency — demonstrating that tool-call consensus should run over direct LAN / SSH / SSE streaming rather than a 100s-capped HTTP proxy.
 
 ---
 

@@ -29,6 +29,7 @@
 """
 import ast
 import concurrent.futures
+import hmac
 import http.server
 import json
 import math
@@ -50,6 +51,7 @@ E = os.environ.get
 UP = E("UPSTREAM", "http://127.0.0.1:8889").rstrip("/")
 BIND = E("BIND", "127.0.0.1")
 PORT = int(E("PORT", "8888"))
+API_KEY = E("TENSORFOLD_API_KEY", "").strip()
 CONSENSUS_SUFFIX = "-consensus"
 DIRECT_SUFFIX = "-direct"
 DEFAULT_CONSENSUS = E("DEFAULT_CONSENSUS", "1") != "0"
@@ -1195,7 +1197,19 @@ class H(http.server.BaseHTTPRequestHandler):
             self.wfile.flush()
         self.close_connection = True
 
+    def _check_auth(self):
+        if not API_KEY or self.path.rstrip("/") == "/health":
+            return True
+        auth = (self.headers.get("Authorization") or "").strip()
+        expected = f"Bearer {API_KEY}"
+        if hmac.compare_digest(auth, expected):
+            return True
+        self.send_json(401, {"error": {"message": "Unauthorized"}})
+        return False
+
     def do_GET(self):
+        if not self._check_auth():
+            return
         if self.path.rstrip("/") == "/v1/models":
             code, j = upstream("/v1/models", None, self.headers.get("Authorization"), 30)
             if code == 200 and isinstance(j.get("data"), list):
@@ -1211,6 +1225,8 @@ class H(http.server.BaseHTTPRequestHandler):
         self.passthrough(None)
 
     def do_POST(self):
+        if not self._check_auth():
+            return
         data = self.rfile.read(int(self.headers.get("Content-Length") or 0))
         try:
             body = json.loads(data) if self.path.rstrip("/") == "/v1/chat/completions" else None
