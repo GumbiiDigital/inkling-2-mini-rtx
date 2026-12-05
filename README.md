@@ -166,3 +166,7 @@ PYTHONPATH=v2/tooling .venv/bin/harbor run -p datasets/pilot10 -e docker -n 1 \
   --ak source_job=jobs/sbp-pilot10-ours-consensus \
   --job-name sbp-pilot10-ours-consensus-regrade
 ```
+
+Before reporting a final pilot score, verify that both jobs contain all ten
+tasks and that each replay used its corresponding patch. See the
+[verification command, Spot recovery procedure and SGLang baseline](swebench/REGRADING.md).
