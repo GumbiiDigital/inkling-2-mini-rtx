@@ -153,14 +153,37 @@ UPSTREAM=http://127.0.0.1:8889 PORT=8888 DEFAULT_CONSENSUS=1 \
 ```
 
 ### Run Paired SWE-bench Pro V2 + Authoritative Fresh-Sandbox Re-Grade
+
+From the root of this Inkling checkout, prepare the pinned benchmark in a sibling directory.
+This setup uses Python 3.12. If you already have the benchmark, point `SWEBENCH_ROOT`
+at that checkout and verify its revision.
+
+```bash
+export INKLING_ROOT="$(pwd -P)"
+export SWEBENCH_ROOT="$(dirname "$INKLING_ROOT")/SWE-bench_Pro-os"
+git clone https://github.com/scaleapi/SWE-bench_Pro-os.git "$SWEBENCH_ROOT"
+git -C "$SWEBENCH_ROOT" checkout --detach 66f92766bba642462d4bbe5479e83f91f9211862
+python3.12 -m venv "$SWEBENCH_ROOT/.venv"
+"$SWEBENCH_ROOT/.venv/bin/python" -m pip install 'harbor==0.22.0' 'mini-swe-agent==2.4.6'
+"$SWEBENCH_ROOT/.venv/bin/python" "$SWEBENCH_ROOT/v2/tooling/make_subset.py" \
+  "$SWEBENCH_ROOT/v2/tasks" "$INKLING_ROOT/swebench/pilot10_ids.txt" "$SWEBENCH_ROOT/datasets/pilot10"
+```
+
+With Docker running, set the base URL and credential for your running Inkling endpoint.
+The wrapper reads the YAML beside it and writes Harbor jobs under the benchmark checkout.
+Existing installations with both files in the benchmark's `local_configs/` directory
+can omit `SWEBENCH_ROOT`.
+
 ```bash
 export OPENAI_API_BASE="http://127.0.0.1:8888/v1"
 export OPENAI_API_KEY="$TENSORFOLD_API_KEY"
 
-# Run pilot10 (inside ~/projects/SWE-bench_Pro-os)
-./local_configs/run_inkling_swebench.sh openai/Inkling-2-Mini-Derisked sbp-pilot10-ours-consensus datasets/pilot10 1 docker
+# Generate patches for the ten pilot tasks
+"$INKLING_ROOT/swebench/run_inkling_swebench.sh" openai/Inkling-2-Mini-Derisked \
+  sbp-pilot10-ours-consensus datasets/pilot10 1 docker
 
 # Authoritative fresh-sandbox re-grade
+cd "$SWEBENCH_ROOT"
 PYTHONPATH=v2/tooling .venv/bin/harbor run -p datasets/pilot10 -e docker -n 1 \
   -a patch_replay:PatchReplayAgent -m replay \
   --ak source_job=jobs/sbp-pilot10-ours-consensus \
