@@ -1,0 +1,310 @@
+diff --git a/zig/src/families/inkling2/mini_model.zig b/zig/src/families/inkling2/mini_model.zig
+index c1c326d..ac969c7 100644
+--- a/zig/src/families/inkling2/mini_model.zig
++++ b/zig/src/families/inkling2/mini_model.zig
+@@ -200,6 +200,7 @@ pub const Model = struct {
+     full: attn.Layer,
+     kv: [2][config.max_visits]u64 = undefined, // a visit's K and V: [slots][kv][len][128] bf16 (kv8: e4m3 codes)
+     kv8: bool = false, // --kv-cache fp8: codes, and an fp32 scale a (slot, key head, position) in `kvs`
++    full_kv8: bool = false, // full visits use fp8 codes + scales (false with TF_INKLING2_FULL_KV_BF16=1: 8 full visits stay bf16)
+     kvs: [2][config.max_visits]u64 = @splat(@splat(0)), // kv8: a visit's K and V scales [slots][kv][len]
+     conv: [config.max_visits][4]u64 = undefined, // a visit's conv states: fp32 [slots][3][C] by Site
+     /// TF_INKLING2_SHARED_KV=1: the whole caches on VMM pages a stream maps as it writes (mini_pages.zig).
+@@ -296,9 +297,18 @@ pub const Model = struct {
+         return p;
+     }
+ 
++    /// TF_INKLING2_FULL_KV_BF16=1: with --kv-cache fp8, keep the 8 full-attention visits in bf16 while the 40 sliding
++    /// visits stay fp8 (zero long-context fp8 quantization error, native bf16 FA2 with no kv8 expand scratch).
++    pub fn fullKvBf16On() bool {
++        const v = std.c.getenv("TF_INKLING2_FULL_KV_BF16") orelse return false;
++        return v[0] == '1';
++    }
++
+     fn blank(gpa: std.mem.Allocator, d: *const cuda.Driver, w: *const wts.Weights, context: usize, slots: usize, kv8: bool, shared_kv: bool) Model {
++        const full_kv8 = kv8 and !fullKvBf16On();
+         return .{
+             .kv8 = kv8,
++            .full_kv8 = full_kv8,
+             .shared_kv = shared_kv,
+             .gpa = gpa,
+             .d = d,
+@@ -309,7 +319,7 @@ pub const Model = struct {
+             .sliding = attn.Layer.sliding(w.config.text.window, if (promptRingOn()) window_rows else prompt_rows),
+             .slide_p = attn.Layer.sliding(w.config.text.window, prompt_rows),
+             .ring_share = promptRingOn(),
+-            .full = attn.Layer.global(@intCast(if (shared_kv) sharedRing(context, kv8) else context)),
++            .full = attn.Layer.global(@intCast(if (shared_kv) sharedRing(context, full_kv8, kv8) else context)),
+             .graphed = graphsOn(),
+         };
+     }
+@@ -337,9 +347,12 @@ pub const Model = struct {
+ 
+     /// Shared KV keeps the served context (the kernels' partial-slot stride, the forward bound) and rounds only the
+     /// slot's ring, so every plane is whole pages: per-head bf16 or fp8 rows, interleaved rows, fp8 scale planes.
+-    fn sharedRing(context: usize, kv8: bool) usize {
+-        if (!kv8) return mini_pages.alignContext(context);
++    fn sharedRing(context: usize, full_kv8: bool, any_kv8: bool) usize {
+         const rows = !envIs("TF_INKLING2_KV_ROWS", "0");
++        if (!full_kv8) {
++            if (any_kv8 and rows) return mini_pages.alignRows(context, 2048);
++            return mini_pages.alignContext(context);
++        }
+         const xr: usize = if (envIs("TF_INKLING2_KV_SCALES", "dense")) 1024 else 32;
+         return @max(mini_pages.alignRows(context, if (rows) 1024 else 128), mini_pages.alignRows(context, xr));
+     }
+@@ -424,11 +437,13 @@ pub const Model = struct {
+         const t = m.c;
+         const kvw: usize = @as(usize, t.local.kv) * t.local.dim;
+         const v = &m.w.plan.visits;
+-        const caches = v.count(.sliding) * m.sliding.ring + if (m.shared_kv) 0 else v.count(.full) * m.full.ring;
++        const per_slide: usize = if (m.kv8) kvw + 4 * @as(usize, t.local.kv) else kvw * 2;
++        const per_full: usize = if (m.full_kv8) kvw + 4 * @as(usize, t.local.kv) else kvw * 2;
++        const slide_bytes = v.count(.sliding) * m.sliding.ring * per_slide * 2;
++        const full_bytes = if (m.shared_kv) 0 else v.count(.full) * m.full.ring * per_full * 2;
+         // dense scales beside shared fp8 pages: a full visit's [slots][kv][ring] fp32, K and V
+-        const dense: usize = if (m.shared_kv and m.kv8 and envIs("TF_INKLING2_KV_SCALES", "dense")) v.count(.full) * m.full.ring * 4 * @as(usize, t.local.kv) * 2 else 0;
+-        const per: usize = if (m.kv8) kvw + 4 * @as(usize, t.local.kv) else kvw * 2; // a position's K (or V) bytes
+-        return caches * per * 2 + dense + 2 * v.count(.conv) * 3 * (2 * kvw + 2 * @as(usize, t.hidden)) * 4;
++        const dense: usize = if (m.shared_kv and m.full_kv8 and envIs("TF_INKLING2_KV_SCALES", "dense")) v.count(.full) * m.full.ring * 4 * @as(usize, t.local.kv) * 2 else 0;
++        return slide_bytes + full_bytes + dense + 2 * v.count(.conv) * 3 * (2 * kvw + 2 * @as(usize, t.hidden)) * 4;
+     }
+ 
+     pub fn deinit(m: *Model) void {
+@@ -474,31 +489,32 @@ pub const Model = struct {
+         if (m.shared_kv) {
+             const nfull = m.w.plan.visits.count(.full);
+             const kvh: usize = t.local.kv;
+-            m.head_rows = m.kv8 and !envIs("TF_INKLING2_KV_ROWS", "0");
+-            m.dense_scales = m.kv8 and envIs("TF_INKLING2_KV_SCALES", "dense");
+-            const row: usize = @as(usize, t.local.dim) * @as(usize, if (m.kv8) 1 else 2) * (if (m.head_rows) kvh else 1);
++            m.head_rows = (m.full_kv8 or m.kv8) and !envIs("TF_INKLING2_KV_ROWS", "0");
++            m.dense_scales = m.full_kv8 and envIs("TF_INKLING2_KV_SCALES", "dense");
++            const row: usize = @as(usize, t.local.dim) * @as(usize, if (m.full_kv8) 1 else 2) * (if (m.head_rows) kvh else 1);
+             // fp8 paged scales: a plane a visit-side, kv fp32 a position
+-            const extra: usize = if (m.kv8 and !m.dense_scales) nfull * 2 else 0;
++            const extra: usize = if (m.full_kv8 and !m.dense_scales) nfull * 2 else 0;
+             if (m.planned == null) m.pages = try mini_pages.Pages.open(m.gpa, m.d, m.device, nfull, m.slots, if (m.head_rows) 1 else kvh, m.full.ring, row, extra, kvh * 4);
+-            if (m.kv8 and !m.dense_scales) m.srow = @intCast(kvh);
++            if (m.full_kv8 and !m.dense_scales) m.srow = @intCast(kvh);
+         }
+         var fulls: usize = 0;
+         for (m.w.plan.visits.slice(), 0..) |step, i| {
+             const full = step.of(.full) != null;
++            const v_kv8 = if (full) m.full_kv8 else m.kv8;
+             const len: usize = if (full) m.full.ring else m.sliding.ring;
+             defer fulls += @intFromBool(full);
+             for (0..2) |side| {
+                 if (full and m.shared_kv) {
+                     m.kv[side][i] = if (m.pages) |p| p.base(fulls, side) else 0;
+-                    if (m.kv8 and m.dense_scales) {
++                    if (m.full_kv8 and m.dense_scales) {
+                         m.kvs[side][i] = try m.alloc(m.slots * len * @as(usize, t.local.kv) * 4);
+-                    } else if (m.kv8) {
++                    } else if (m.full_kv8) {
+                         m.kvs[side][i] = if (m.pages) |p| p.extraBase(fulls * 2 + side) else 0;
+                     }
+                     continue;
+                 }
+-                m.kv[side][i] = try m.alloc(m.slots * len * kvw * @as(usize, if (m.kv8) 1 else 2));
+-                if (m.kv8) m.kvs[side][i] = try m.alloc(m.slots * len * @as(usize, t.local.kv) * 4);
++                m.kv[side][i] = try m.alloc(m.slots * len * kvw * @as(usize, if (v_kv8) 1 else 2));
++                if (v_kv8) m.kvs[side][i] = try m.alloc(m.slots * len * @as(usize, t.local.kv) * 4);
+             }
+             for (std.enums.values(Site)) |site| {
+                 const width: usize = if (site == .k or site == .v) kvw else t.hidden;
+diff --git a/zig/src/families/inkling2/mini_native.zig b/zig/src/families/inkling2/mini_native.zig
+index 2239734..e08acaf 100644
+--- a/zig/src/families/inkling2/mini_native.zig
++++ b/zig/src/families/inkling2/mini_native.zig
+@@ -132,7 +132,7 @@ pub fn open(gpa: std.mem.Allocator, io: std.Io, ctx: *const cuda.Context, dir: [
+     own.m.vision = own.v;
+     own.b.vision = own.v;
+     if (own.v) |vis| std.log.info("Inkling 2 Mini vision: {d} layers, {d:.2} GiB weights, up to {d} image tokens / {d} images", .{ vis.c.layers, gib(vis.w.bytes), vis.limits.image_tokens, vis.limits.max_images });
+-    if (own.m.pages != null and o.kv8) {
++    if (own.m.pages != null and own.m.full_kv8) {
+         // upstream grows its fp8 expand scratch from free device memory as prompts grow; here that memory is the
+         // page ledger's, so one scratch is made now and counted with the model
+         const kvh: u32 = own.w.config.text.local.kv;
+@@ -149,7 +149,8 @@ pub fn open(gpa: std.mem.Allocator, io: std.Io, ctx: *const cuda.Context, dir: [
+         }
+     }
+     if (own.m.pages) |p| std.log.info("Inkling 2 Mini shared KV: whole caches on {d} MiB pages, {d} positions a page, {d:.2} GiB a full window, leased per request", .{ p.g.page_bytes >> 20, p.g.rowsPerPage(), gib(p.g.bytesAt(context)) });
+-    std.log.info("Inkling 2 Mini: {d} visits a token ({d} sliding, {d} full, {d} conv slots a stream), {d} streams of {d} positions ({s} caches), {d:.2} GiB of weights", .{ own.w.plan.visits.len, own.w.plan.visits.count(.sliding), own.w.plan.visits.count(.full), own.w.plan.visits.count(.conv), n, context, if (o.kv8) "fp8" else "bf16", gib(own.w.bytes) });
++    const kv_desc: []const u8 = if (o.kv8 and !own.m.full_kv8) "mixed (sliding fp8, full bf16)" else if (o.kv8) "fp8" else "bf16";
++    std.log.info("Inkling 2 Mini: {d} visits a token ({d} sliding, {d} full, {d} conv slots a stream), {d} streams of {d} positions ({s} caches), {d:.2} GiB of weights", .{ own.w.plan.visits.len, own.w.plan.visits.count(.sliding), own.w.plan.visits.count(.full), own.w.plan.visits.count(.conv), n, context, kv_desc, gib(own.w.bytes) });
+     return .{
+         .backend = own.b.backend(),
+         .facts = own.b.facts(),
+diff --git a/zig/src/families/inkling2/mini_snap.zig b/zig/src/families/inkling2/mini_snap.zig
+index a3073d5..769557e 100644
+--- a/zig/src/families/inkling2/mini_snap.zig
++++ b/zig/src/families/inkling2/mini_snap.zig
+@@ -27,8 +27,9 @@ pub fn tail(window: usize, at: usize) usize {
+ }
+ 
+ /// A cached position's bytes a key head: bf16 rows, or fp8 codes (their scale copied beside them).
+-fn rowBytes(m: *const mm.Model) usize {
+-    return @as(usize, m.c.local.dim) * @as(usize, if (m.kv8) 1 else 2);
++fn rowBytesFor(m: *const mm.Model, full: bool) usize {
++    const kv8 = if (full) m.full_kv8 else m.kv8;
++    return @as(usize, m.c.local.dim) * @as(usize, if (kv8) 1 else 2);
+ }
+ 
+ fn convWidth(m: *const mm.Model, site: mm.Site) usize {
+@@ -43,11 +44,12 @@ pub fn each(m: *const mm.Model, slot: usize, at: usize, ctx: anytype, comptime f
+ 
+ /// `each`, or with `whole` every whole-cache row from 0 (a host state holds no pages: all of them are copied).
+ pub fn eachState(m: *const mm.Model, slot: usize, at: usize, whole: bool, ctx: anytype, comptime f: fn (@TypeOf(ctx), dev: u64, off: usize, len: usize) anyerror!void) !void {
+-    const rb = rowBytes(m);
+     const kvh: usize = m.c.local.kv;
+     var off: usize = 0;
+     for (m.w.plan.visits.slice(), 0..) |step, v| {
+         const full = step.of(.full) != null;
++        const v_kv8 = if (full) m.full_kv8 else m.kv8;
++        const rb = rowBytesFor(m, full);
+         const len: usize = if (full) m.full.ring else m.sliding.ring;
+         // shared KV: a whole cache's whole pages stay shared (Saved.pages); only its partly filled last page's rows copy
+         const from = if (!full) at - tail(m.c.window, at) else if (m.shared_kv and !whole) m.pageStart(at) else 0;
+@@ -67,7 +69,7 @@ pub fn eachState(m: *const mm.Model, slot: usize, at: usize, whole: bool, ctx: a
+                     const run = @min(at - p, len - row);
+                     try f(ctx, base + row * rb, off, run * rb);
+                     off += run * rb;
+-                    if (m.kv8 and !shared) { // the run's scales: an fp32 a position, [slots][kv][len] as the codes
++                    if (v_kv8 and !shared) { // the run's scales: an fp32 a position, [slots][kv][len] as the codes
+                         const sb = m.kvs[side][v] + ((slot * kvh + h) * len + row) * 4;
+                         try f(ctx, sb, off, run * 4);
+                         off += run * 4;
+@@ -75,7 +77,7 @@ pub fn eachState(m: *const mm.Model, slot: usize, at: usize, whole: bool, ctx: a
+                     p += run;
+                 }
+             }
+-            if (shared and m.kv8) {
++            if (shared and m.full_kv8) {
+                 if (m.srow != 0) { // a scale plane [slots][ring][kv]: rows past its own page start
+                     const sf = if (whole) 0 else m.scaleStart(at);
+                     const sr: usize = @as(usize, m.srow) * 4;
+@@ -109,15 +111,25 @@ fn fullVisitCount(m: *const mm.Model) usize {
+     return n;
+ }
+ 
+-/// Blocks per 2,048-row shared host global-KV column (codes + scales), or null when layout falls back to whole copies.
++fn hostColRows(m: *const mm.Model) usize {
++    return if (m.full_kv8) host_col_rows else host_col_rows / 2;
++}
++
++/// Blocks per shared host global-KV column (2,048 rows for fp8 + scales, 1,024 rows for bf16), or null on fallback.
+ fn pagedHostColBlocks(m: *const mm.Model) ?usize {
+-    if (m.host == null or m.pages == null or !m.head_rows or !m.kv8 or m.srow == 0 or m.dense_scales) return null;
+-    if (host_col_rows * @as(usize, m.c.local.kv) * @as(usize, m.c.local.dim) != mini_host.block) return null;
++    if (m.host == null or m.pages == null or !m.head_rows) return null;
++    const col_rows = hostColRows(m);
++    const rb = rowBytesFor(m, true);
++    if (col_rows * @as(usize, m.c.local.kv) * rb != mini_host.block) return null;
+     const n_full = fullVisitCount(m);
+     if (n_full == 0) return null;
+-    const scale_bytes = host_col_rows * @as(usize, m.srow) * 4;
+-    const scale_blocks = std.math.divCeil(usize, n_full * 2 * scale_bytes, mini_host.block) catch return null;
+-    return n_full * 2 + scale_blocks;
++    if (m.full_kv8) {
++        if (m.srow == 0 or m.dense_scales) return null;
++        const scale_bytes = col_rows * @as(usize, m.srow) * 4;
++        const scale_blocks = std.math.divCeil(usize, n_full * 2 * scale_bytes, mini_host.block) catch return null;
++        return n_full * 2 + scale_blocks;
++    }
++    return n_full * 2;
+ }
+ 
+ fn eachSplit(m: *const mm.Model, slot: usize, at: usize, c: anytype) !void {
+@@ -131,7 +143,7 @@ fn eachSplitFrom(m: *const mm.Model, slot: usize, from_row: usize, at: usize, c:
+             return w.c.small(dev, len);
+         }
+     };
+-    const rb = rowBytes(m);
++    const rb = rowBytesFor(m, true);
+     const kvh: usize = m.c.local.kv;
+     if (from_row < at) {
+         const rem = at - from_row;
+@@ -142,7 +154,7 @@ fn eachSplitFrom(m: *const mm.Model, slot: usize, from_row: usize, at: usize, c:
+                 if (m.head_rows) {
+                     try c.big(m.kv[side][v] + (slot * len + from_row) * kvh * rb, rem * kvh * rb);
+                 } else for (0..kvh) |h| try c.big(m.kv[side][v] + ((slot * kvh + h) * len + from_row) * rb, rem * rb);
+-                if (m.kv8) {
++                if (m.full_kv8) {
+                     if (m.srow != 0) {
+                         const sr: usize = @as(usize, m.srow) * 4;
+                         try c.big(m.kvs[side][v] + (slot * len + from_row) * sr, rem * sr);
+@@ -163,7 +175,7 @@ fn SkipFull(comptime W: type) type {
+         fn piece(s: @This(), dev: u64, off: usize, len: usize) anyerror!void {
+             const p = s.m.pages.?;
+             if (dev >= p.vmm.va and dev < p.vmm.va + p.vmm.va_len) return; // a whole-cache run: eachSplit's big
+-            if (s.m.kv8 and s.m.dense_scales and isDense(s.m, dev)) return;
++            if (s.m.full_kv8 and s.m.dense_scales and isDense(s.m, dev)) return;
+             return W.piece(s.inner, dev, off, len);
+         }
+     };
+@@ -191,8 +203,9 @@ const Count = struct {
+ /// whole blocks of every row).
+ pub fn bytes(m: *const mm.Model, at: usize) u64 {
+     if (pagedHostColBlocks(m)) |cb| {
+-        const n_cols = at / host_col_rows;
+-        const tn = splitBytesFrom(m, n_cols * host_col_rows, at);
++        const col_rows = hostColRows(m);
++        const n_cols = at / col_rows;
++        const tn = splitBytesFrom(m, n_cols * col_rows, at);
+         return @as(u64, n_cols) * cb * mini_host.block + std.mem.alignForward(u64, tn[0] + tn[1], mini_host.block);
+     }
+     if (m.host != null) return std.mem.alignForward(u64, wholeBytes(m, at), mini_host.block);
+@@ -262,10 +275,11 @@ fn hostMoveFrom(m: *const mm.Model, s: cuda.Stream, slot: usize, from_row: usize
+ fn colMove(m: *const mm.Model, s: cuda.Stream, slot: usize, col_idx: usize, arena: *const mini_host.Arena, blocks: []const u32, out: bool) !void {
+     const n_full = fullVisitCount(m);
+     const kvh: usize = m.c.local.kv;
+-    const rb = rowBytes(m);
++    const rb = rowBytesFor(m, true);
++    const col_rows = hostColRows(m);
+     const sr: usize = @as(usize, m.srow) * 4;
+-    const row0 = col_idx * host_col_rows;
+-    const scale_bytes = host_col_rows * sr;
++    const row0 = col_idx * col_rows;
++    const scale_bytes = col_rows * sr;
+     const scale_copy: mini_host.Copy = .{ .d = m.d, .s = s, .arena = arena, .blocks = blocks, .out = out };
+     var bi: usize = 0;
+     var scale_off: usize = n_full * 2 * mini_host.block;
+@@ -280,9 +294,11 @@ fn colMove(m: *const mm.Model, s: cuda.Stream, slot: usize, col_idx: usize, aren
+             else
+                 try m.d.check(m.d.api.cuMemcpyHtoDAsync_v2(dev_kv, host_kv, mini_host.block, s.handle), "copy an Inkling KV column from host");
+             bi += 1;
+-            const dev_kvs = m.kvs[side][v] + (slot * len + row0) * sr;
+-            try scale_copy.copy(dev_kvs, scale_off, scale_bytes);
+-            scale_off += scale_bytes;
++            if (m.full_kv8) {
++                const dev_kvs = m.kvs[side][v] + (slot * len + row0) * sr;
++                try scale_copy.copy(dev_kvs, scale_off, scale_bytes);
++                scale_off += scale_bytes;
++            }
+         }
+     }
+ }
+@@ -332,8 +348,9 @@ pub fn save(gpa: std.mem.Allocator, m: *const mm.Model, s: cuda.Stream, slot: us
+     errdefer gpa.destroy(k);
+     if (m.host) |arena| {
+         if (pagedHostColBlocks(m)) |cb| {
+-            const n_cols = @as(usize, at) / host_col_rows;
+-            const from_row = n_cols * host_col_rows;
++            const col_rows = hostColRows(m);
++            const n_cols = @as(usize, at) / col_rows;
++            const from_row = n_cols * col_rows;
+             const cols = try arena.gpa.alloc(*mini_host.Col, n_cols);
+             var filled = arena.copySlotCols(cols, slot);
+             const reused = filled;
+@@ -380,8 +397,9 @@ pub fn restore(m: *mm.Model, s: cuda.Stream, slot: usize, k: *const Saved) !void
+         const blocks = k.host orelse return error.Inkling2StateOfAnotherPlan;
+         try p.releaseSlot(s, slot, 0);
+         try p.ensure(s, slot, 0, k.at);
++        const col_rows = hostColRows(m);
+         for (cols, 0..) |col, ci| try colMove(m, s, slot, ci, arena, col.blocks, false);
+-        try hostMoveFrom(m, s, slot, cols.len * host_col_rows, k.at, arena, blocks, false);
++        try hostMoveFrom(m, s, slot, cols.len * col_rows, k.at, arena, blocks, false);
+         arena.setSlotCols(s, slot, cols) catch {};
+         return;
+     }

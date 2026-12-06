@@ -286,7 +286,7 @@ build_or_restore_engine() {
   fi
   log "Built successfully: $(tensorfold-native --version)"
 
-  # Always archive a reusable binary bundle so the Mac controller can cache it locally
+  # Always archive a reusable binary bundle so the local controller can cache it
   tar -czf "$PREBUILT_TAR" "$PREFIX"
   log "Saved reusable binary archive: $PREBUILT_TAR ($(du -h "$PREBUILT_TAR" | awk '{print $1}'))"
 

@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 """
-End-to-End Verification Suite for TensorFold v6g + Consensus v5.4 Proxy.
+End-to-End Verification Suite for TensorFold v6h + Consensus v5.5 Proxy.
 
 Reads configuration strictly from environment variables (no hardcoded keys or IPs):
   BASE_URL            Proxy base URL (default: http://127.0.0.1:8888)
@@ -82,7 +82,7 @@ def main():
     nonce = uuid.uuid4().hex[:8]
     direct_base = DIRECT_URL or BASE_URL
     direct_model = MODEL if DIRECT_URL else f"{MODEL}-direct"
-    print(f"=== v6g + v5.4 E2E Verification Suite (nonce={nonce}) ===")
+    print(f"=== v6h + v5.5 E2E Verification Suite (nonce={nonce}) ===")
     print(f"BASE_URL={BASE_URL}  DIRECT_TARGET={direct_base} ({direct_model})  MODEL={MODEL}")
 
     # Gate 1: Health & /v1/models

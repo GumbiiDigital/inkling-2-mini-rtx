@@ -1,12 +1,16 @@
 # Secrets & local runtime state
-secret.env
+.env
 *.env
+!.env.example
+secret.env
 *.key
 *.pid
 *.log
 
-# Large binaries & caches
+# Large binaries, model weights & caches
 cache/
+nv-cache/
+work/
 *.tar.gz
 *.safetensors
 *.bin

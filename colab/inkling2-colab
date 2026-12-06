@@ -144,7 +144,7 @@ cmd_start() {
   remote_ssh "DERISKED=1 PARALLEL=${PARALLEL} CONTEXT=${CONTEXT} MAX_TOKENS=${MAX_TOKENS} REASONING_EFFORT=${REASONING_EFFORT} PORT=${REMOTE_PORT} bash /content/inkling2/inkling2_mini_colab_g4.sh all"
 
   if [[ ! -s "$LOCAL_PREBUILT" ]]; then
-    log "Caching compiled TensorFold v3.5 binary locally on this Mac for ~3s restores next time..."
+    log "Caching compiled TensorFold binary locally for ~3s restores next time..."
     "$COLAB_BIN" download -s "$SESSION" /content/inkling2/tensorfold-prebuilt.tar.gz "$LOCAL_PREBUILT" || true
   fi
 

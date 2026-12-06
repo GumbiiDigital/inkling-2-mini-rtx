@@ -1,0 +1,119 @@
+diff --git a/zig/src/families/inkling2/kernels.zig b/zig/src/families/inkling2/kernels.zig
+index b1fa2f4..bfe87c8 100644
+--- a/zig/src/families/inkling2/kernels.zig
++++ b/zig/src/families/inkling2/kernels.zig
+@@ -141,6 +141,7 @@ pub const Kernels = struct {
+     fa2: [6]cuda.Function,
+     proj_p: cuda.Function,
+     kv8_expand: cuda.Function, // TF_INKLING2_FA2_KV8_EXPAND: a global fp8 prefix into bf16 rows for the bf16 FA2 launch
++    sms: u32 = 0, // device multiprocessor count for SM-scaled global decode wave targets
+ 
+     pub fn load(d: *const cuda.Driver) !Kernels {
+         if (!cuda.kernels.available) return error.BuiltWithoutKernels;
+@@ -522,7 +523,7 @@ fn attendWith(k: *const Kernels, s: cuda.Stream, r: Rows, l: Layer, stride: u32,
+         a.add(scale);
+         a.add(int(1));
+         addScales(&a, kv);
+-        try attnGo(k, s, kv, .{ .x = r.n_tiles, .y = r.kv_heads, .z = zBlocks(slots_rh, r.n_tiles * r.kv_heads) }, &a);
++        try attnGo(k, s, kv, .{ .x = r.n_tiles, .y = r.kv_heads, .z = zBlocks(k.sms, slots_rh, r.n_tiles * r.kv_heads) }, &a);
+     } else if (r.streams == 1) { // one stream's rows: 128 pairs a block share each K/V tile, the fold's bits
+         var p: cuda.Args = .{};
+         for ([_]u64{ q, kv.k, kv.v, tab, r.segs, part_o, part_ml }) |v| p.add(v);
+@@ -677,14 +678,16 @@ fn prompt8FastOn() bool {
+ /// window (256 at 262,144 tokens), most of them past every row; each z block takes every gridDim.z-th slot in turn
+ /// (attention.cu), so the partials are the same bits whatever the grid. Unset: about two waves of resident blocks
+ /// (two a GB10 SM) over the call's (tile, key head) pairs; 0 launches a block a slot, as before; N caps at N.
+-fn zBlocks(slots_rh: u32, pairs: u32) u32 {
++fn zBlocks(sms: u32, slots_rh: u32, pairs: u32) u32 {
+     const S = struct {
+         var v: ?u32 = null;
+     };
+     if (S.v == null) S.v = if (std.c.getenv("TF_INKLING2_GLOBAL_ZCAP")) |e| std.fmt.parseInt(u32, std.mem.span(e), 10) catch 0 else std.math.maxInt(u32);
+     const cap = S.v.?;
+     if (cap == 0) return slots_rh;
+-    const want = if (cap == std.math.maxInt(u32)) @max(4, std.math.divCeil(u32, 192, @max(1, pairs)) catch unreachable) else cap;
++    // Two waves of two resident CTAs/SM: 192 on 48-SM GB10, 680 on 170-SM RTX 5090, 752 on 188-SM RTX PRO 6000.
++    const wave_ctas: u32 = @max(192, sms * 4);
++    const want = if (cap == std.math.maxInt(u32)) @max(4, std.math.divCeil(u32, wave_ctas, @max(1, pairs)) catch unreachable) else cap;
+     return @min(slots_rh, want);
+ }
+ 
+diff --git a/zig/src/families/inkling2/mini_model.zig b/zig/src/families/inkling2/mini_model.zig
+index 1359dd2..0a17d15 100644
+--- a/zig/src/families/inkling2/mini_model.zig
++++ b/zig/src/families/inkling2/mini_model.zig
+@@ -30,8 +30,9 @@ const WideGraphKey = struct {
+ const WideGraph = struct {
+     key: WideGraphKey,
+     exec: cuda.graph.Exec,
++    last_used: u64 = 0,
+ };
+-const wide_graph_cap = 64;
++const wide_graph_cap = 256;
+ /// Decode rows a forward takes over every stream.
+ pub const round_rows = 64;
+ /// The widest window one stream verifies in a decode forward.
+@@ -85,6 +86,7 @@ pub const Kernels = struct {
+         k.dense = try cuda.dense_rows.DenseRows.load(d);
+         errdefer k.dense.unload();
+         const sms: usize = @intCast(try ctx.attribute(.multiprocessor_count));
++        k.attn.sms = @intCast(sms);
+         k.nv = try cuda.experts.Nvfp4Experts.load(d, sms);
+         errdefer k.nv.unload();
+         // TF_INKLING2_EXPERT_SPLIT=0: decode experts one warp a 32-column unit, as before (the split gives the same bits)
+@@ -246,7 +248,10 @@ pub const Model = struct {
+     head16: u64 = 0,
+     /// Drafted / multi-row verify rounds as CUDA graphs, keyed by (rows, streams, n_tiles, hist_on, lazy, taps_on).
+     wide_graphs: [wide_graph_cap]?WideGraph = @splat(null),
+-    wide_graph_next: usize = 0,
++    wide_graph_tick: u64 = 0,
++    wide_graph_hits: u64 = 0,
++    wide_graph_misses: u64 = 0,
++    wide_graph_evicts: u64 = 0,
+     graphed: bool = true,
+     /// TF_INKLING2_LAZY_HEAD=1: an FP8 proxy of the head with per-row error bounds; exact logits for the candidates.
+     lazy: ?ops.Lazy = null,
+@@ -998,20 +1003,38 @@ pub const Model = struct {
+                 .taps_on = m.taps_on,
+                 .head16 = m.head16 != 0 and !m.lazyFor(heads),
+             };
+-            for (&m.wide_graphs) |*wg| {
++            m.wide_graph_tick +%= 1;
++            var free_idx: ?usize = null;
++            var lru_idx: usize = 0;
++            var lru_tick: u64 = std.math.maxInt(u64);
++            for (&m.wide_graphs, 0..) |*wg, i| {
+                 if (wg.*) |*e| {
+                     if (std.meta.eql(e.key, key)) {
++                        e.last_used = m.wide_graph_tick;
++                        m.wide_graph_hits += 1;
+                         try e.exec.launchOn(s);
+                         if (m.lazyFor(heads)) try m.lazyTrace(s, heads);
+                         return;
+                     }
++                    if (e.last_used < lru_tick) {
++                        lru_tick = e.last_used;
++                        lru_idx = i;
++                    }
++                } else if (free_idx == null) {
++                    free_idx = i;
+                 }
+             }
+             const exec = try m.capture(k, s, &r);
+-            const idx = m.wide_graph_next % wide_graph_cap;
+-            m.wide_graph_next +%= 1;
+-            if (m.wide_graphs[idx]) |*old| old.exec.deinit();
+-            m.wide_graphs[idx] = .{ .key = key, .exec = exec };
++            const idx = free_idx orelse lru_idx;
++            if (m.wide_graphs[idx]) |*old| {
++                old.exec.deinit();
++                m.wide_graph_evicts += 1;
++            }
++            m.wide_graph_misses += 1;
++            m.wide_graphs[idx] = .{ .key = key, .exec = exec, .last_used = m.wide_graph_tick };
++            if (std.c.getenv("TF_INKLING2_GRAPH_TRACE") != null and (m.wide_graph_misses % 16 == 0 or m.wide_graph_evicts > 0)) {
++                std.log.info("Inkling wide graphs: hits={d} misses={d} evicts={d} (rows={d} streams={d} tiles={d} lazy={} head16={})", .{ m.wide_graph_hits, m.wide_graph_misses, m.wide_graph_evicts, key.rows, key.streams, key.n_tiles, key.lazy, key.head16 });
++            }
+             try m.wide_graphs[idx].?.exec.launchOn(s);
+             if (m.lazyFor(heads)) try m.lazyTrace(s, heads);
+             return;

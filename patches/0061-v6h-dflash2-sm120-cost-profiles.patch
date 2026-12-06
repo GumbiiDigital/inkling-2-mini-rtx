@@ -1,0 +1,130 @@
+diff --git a/zig/src/families/inkling2/mini_backend.zig b/zig/src/families/inkling2/mini_backend.zig
+index 6385118..6e084aa 100644
+--- a/zig/src/families/inkling2/mini_backend.zig
++++ b/zig/src/families/inkling2/mini_backend.zig
+@@ -255,9 +255,48 @@ pub const Mini = struct {
+ 
+     /// The round loop's facts: no draft head of its own; windows of up to verify_rows rows (a drafter's, or copies
+     /// with TF_INKLING2_COPY_DRAFTS=1), streams sharing a forward.
++    /// SM120 (RTX 5090 / RTX PRO 6000) shared verify round ms profile: flatter row slope than GB10 due to 6.5x memory
++    /// bandwidth and higher tensor-core throughput. Opt-in via TF_INKLING2_COST_PROFILE=sm120 or custom override via
++    /// TF_INKLING2_SHARED_COSTS_SPEC="1:4.8,2:5.2,4:5.8,8:6.8,16:9.0,32:13.5,64:23.0".
++    const shared_costs_sm120 = [_]lanes.config.Cost{
++        .{ .width = 1, .ms = 4.8 },  .{ .width = 2, .ms = 5.2 },  .{ .width = 3, .ms = 5.5 },  .{ .width = 4, .ms = 5.8 },
++        .{ .width = 6, .ms = 6.3 },  .{ .width = 8, .ms = 6.8 },  .{ .width = 12, .ms = 7.9 }, .{ .width = 16, .ms = 9.0 },
++        .{ .width = 24, .ms = 11.2 }, .{ .width = 32, .ms = 13.5 }, .{ .width = 48, .ms = 18.2 }, .{ .width = 64, .ms = 23.0 },
++    };
++
++    fn sm120ProfileOn() bool {
++        const v = std.c.getenv("TF_INKLING2_COST_PROFILE") orelse return false;
++        return std.mem.eql(u8, std.mem.span(v), "sm120");
++    }
++
++    fn customSharedCosts() ?[]const lanes.config.Cost {
++        const S = struct {
++            var parsed: bool = false;
++            var buf: [32]lanes.config.Cost = undefined;
++            var len: usize = 0;
++        };
++        if (!S.parsed) {
++            S.parsed = true;
++            if (std.c.getenv("TF_INKLING2_SHARED_COSTS_SPEC")) |raw| {
++                var it = std.mem.splitScalar(u8, std.mem.span(raw), ',');
++                while (it.next()) |tok| {
++                    if (S.len >= S.buf.len) break;
++                    const sep = std.mem.indexOfScalar(u8, tok, ':') orelse continue;
++                    const w = std.fmt.parseInt(u32, tok[0..sep], 10) catch continue;
++                    const ms = std.fmt.parseFloat(f64, tok[sep + 1 ..]) catch continue;
++                    if (w > 0 and ms > 0) {
++                        S.buf[S.len] = .{ .width = w, .ms = ms };
++                        S.len += 1;
++                    }
++                }
++            }
++        }
++        return if (S.len > 0) S.buf[0..S.len] else null;
++    }
++
+     pub fn facts(x: *const Mini) lanes.Model {
+         const copies = copyDrafts();
+-        const sc: []const lanes.config.Cost = if (!sharedCostsOn()) &.{} else if (pricingV2On()) &shared_costs_v2 else if (repriceOn()) &shared_costs else &shared_costs_old;
++        const sc: []const lanes.config.Cost = if (!sharedCostsOn()) &.{} else if (customSharedCosts()) |c| c else if (sm120ProfileOn()) &shared_costs_sm120 else if (pricingV2On()) &shared_costs_v2 else if (repriceOn()) &shared_costs else &shared_costs_old;
+         const wc: []const lanes.config.Cost = if (loneCostsOn()) &lone_costs else &.{};
+         return .{ .copy_drafts = copies, .exact_width = verify_rows, .gpu_tokens = false, .mtp = false, .speculate = false, .hidden_rows = true, .plain_share = true, .batch_rows = round_rows, .max_streams = @intCast(@min(x.m.slots, round_rows)), .shared_costs = sc, .window_costs = wc, .window_costs_lone = true };
+     }
+diff --git a/zig/src/families/inkling2/mini_dflash.zig b/zig/src/families/inkling2/mini_dflash.zig
+index 8780fa6..e4148c5 100644
+--- a/zig/src/families/inkling2/mini_dflash.zig
++++ b/zig/src/families/inkling2/mini_dflash.zig
+@@ -148,6 +148,48 @@ const hold_costs_v2 = [_]HoldCost{
+     .{ .streams = 5, .depth = 1, .ms = 4.0 }, .{ .streams = 5, .depth = 7, .ms = 4.0 },
+     .{ .streams = 8, .depth = 1, .ms = 4.1 }, .{ .streams = 8, .depth = 7, .ms = 4.1 },
+ };
++/// SM120 (RTX 5090 / RTX PRO 6000) DFlash2 hold pass ms by stream count (opt-in via TF_INKLING2_COST_PROFILE=sm120
++/// or custom override via TF_INKLING2_HOLD_COSTS_SPEC="1:0.75,2:0.80,4:0.95,8:1.25").
++const hold_costs_sm120 = [_]HoldCost{
++    .{ .streams = 1, .depth = 1, .ms = 0.75 }, .{ .streams = 1, .depth = 7, .ms = 0.75 },
++    .{ .streams = 2, .depth = 1, .ms = 0.80 }, .{ .streams = 2, .depth = 7, .ms = 0.80 },
++    .{ .streams = 3, .depth = 1, .ms = 0.90 }, .{ .streams = 3, .depth = 7, .ms = 0.90 },
++    .{ .streams = 4, .depth = 1, .ms = 0.95 }, .{ .streams = 4, .depth = 7, .ms = 0.95 },
++    .{ .streams = 5, .depth = 1, .ms = 1.15 }, .{ .streams = 5, .depth = 7, .ms = 1.15 },
++    .{ .streams = 8, .depth = 1, .ms = 1.25 }, .{ .streams = 8, .depth = 7, .ms = 1.25 },
++};
++
++fn sm120ProfileOn() bool {
++    const v = std.c.getenv("TF_INKLING2_COST_PROFILE") orelse return false;
++    return std.mem.eql(u8, std.mem.span(v), "sm120");
++}
++
++fn customHoldCosts() ?[]const HoldCost {
++    const S = struct {
++        var parsed: bool = false;
++        var buf: [32]HoldCost = undefined;
++        var len: usize = 0;
++    };
++    if (!S.parsed) {
++        S.parsed = true;
++        if (std.c.getenv("TF_INKLING2_HOLD_COSTS_SPEC")) |raw| {
++            var it = std.mem.splitScalar(u8, std.mem.span(raw), ',');
++            while (it.next()) |tok| {
++                if (S.len + 2 > S.buf.len) break;
++                const sep = std.mem.indexOfScalar(u8, tok, ':') orelse continue;
++                const st = std.fmt.parseInt(u32, tok[0..sep], 10) catch continue;
++                const ms = std.fmt.parseFloat(f64, tok[sep + 1 ..]) catch continue;
++                if (st > 0 and ms > 0) {
++                    S.buf[S.len] = .{ .streams = st, .depth = 1, .ms = ms };
++                    S.buf[S.len + 1] = .{ .streams = st, .depth = 7, .ms = ms };
++                    S.len += 2;
++                }
++            }
++        }
++    }
++    return if (S.len > 0) S.buf[0..S.len] else null;
++}
++
+ fn pricingV2On() bool {
+     return envOn("TF_INKLING2_DFLASH2_PRICING_V2");
+ }
+@@ -796,7 +838,7 @@ pub const Drafter = struct {
+ 
+     fn factsFn(ptr: *anyopaque) dr.Facts {
+         const x = self(ptr);
+-        const costs: []const HoldCost = if (!costsOn()) &.{} else if (pricingV2On()) &hold_costs_v2 else if (repriceOn()) &hold_costs else &hold_costs_old;
++        const costs: []const HoldCost = if (!costsOn()) &.{} else if (customHoldCosts()) |c| c else if (sm120ProfileOn()) &hold_costs_sm120 else if (pricingV2On()) &hold_costs_v2 else if (repriceOn()) &hold_costs else &hold_costs_old;
+         return .{ .depth = depth, .step_ms = 0, .fixed_block = true, .plain_guard = true, .batched = true, .stream_bytes = laneBytes(), .hold_costs = costs, .chances = x.chances, .slack = if (x.chances) depth else 0, .confidence_floor = confidence(), .fresh_holds = x.vcap, .fresh_lone = x.vcap };
+     }
+ 
+diff --git a/zig/src/families/inkling2/mini_native.zig b/zig/src/families/inkling2/mini_native.zig
+index 04d71e3..62566f3 100644
+--- a/zig/src/families/inkling2/mini_native.zig
++++ b/zig/src/families/inkling2/mini_native.zig
+@@ -190,7 +190,8 @@ pub fn openDrafter(gpa: std.mem.Allocator, io: std.Io, p: *anyopaque, dir: []con
+         const d = try dflash.Drafter.init(gpa, io, own.m.d, own.s, &own.w, &own.k, own.m.context, dir);
+         own.m.drafter_window = dflash.window;
+         try own.b.attachDFlash(d);
+-        std.log.info("Inkling 2 Mini DFlash2: {d} drafts a block from {s} (Apache-2.0), {s} head, chances {s}, block verification {s}, {d:.2} GiB fixed, {d:.2} GiB a stream", .{ dflash.depth, dir, if (d.head) |h| (if (h.mode == .fp4) "nvfp4" else "fp8") else "bf16", if (d.chances) "lone streams" else "off", if (@import("mini_bv.zig").on()) "on" else "off", gib(d.fixedBytes()), gib(dflash.laneBytes()) });
++        const chances_desc: []const u8 = if (d.chances_shared) "all streams" else if (d.chances) "lone streams" else "off";
++        std.log.info("Inkling 2 Mini DFlash2: {d} drafts a block from {s} (Apache-2.0), {s} head, chances {s}, block verification {s}, {d:.2} GiB fixed, {d:.2} GiB a stream", .{ dflash.depth, dir, if (d.head) |h| (if (h.mode == .fp4) "nvfp4" else "fp8") else "bf16", chances_desc, if (@import("mini_bv.zig").on()) "on" else "off", gib(d.fixedBytes()), gib(dflash.laneBytes()) });
+         return .{ .drafter = d.drafter(), .ctx = d, .close = closeDFlash, .reserve = reserveDFlash };
+     }
+     own.m.drafter_window = null;

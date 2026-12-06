@@ -1,49 +1,51 @@
 #!/usr/bin/env python3
-"""Standalone OpenAI-compatible Consensus v5.3 (Default-On + Agentic Tool DeepConf + Python-Verified 3-Wave DeepConf) proxy for TensorFold v6f.
+"""Standalone OpenAI-compatible Consensus v5.5 (Default-On + Quorum-2 Tool DeepConf + Real-Time Loop-Guard + Context Compaction + Python-Verified 3-Wave DeepConf) proxy for TensorFold v6h.
 
-- Model "<id>" (DEFAULT_CONSENSUS=1) and "<id>-consensus" run Consensus v5.3 automatically.
+- Model "<id>" (DEFAULT_CONSENSUS=1) and "<id>-consensus" run Consensus v5.5 automatically.
 - Model "<id>-direct" passes through unchanged to UPSTREAM (:8889) as raw single-pass inference.
 - Agentic tool-calling requests (caller supplies `tools`):
-  * Requests native `v6f` logprobs + soft thinking landing (`thinking_budget`, `answer_max=8192`).
+  * Requests native `v6h` logprobs + soft thinking landing (`TOOL_THINK_BUDGET=20480`, `answer_max=8192`).
   * Fast path (N=1, ~0% overhead) on routine, clean, high-DeepConf valid tool calls (`rtok < 2500`,
     `r_mean >= -0.92`, `r_tail512 >= -1.10`).
   * Adaptive DeepConf Wave (+3 parallel -> N=4 on warm VRAM prompt cache) fires automatically on
-    DeepConf uncertainty, deep reasoning turns (`rtok >= 2500`), missing/malformed tool calls, or cap-hits,
-    ranking canonical tool-call clusters by Sharpened Relative DeepConf (`beta=5.0`).
+    DeepConf uncertainty, deep reasoning turns (`rtok >= 2500`), missing/malformed tool calls, or cap-hits.
+  * Quorum-2 Early-Cancellation (`TOOL_QUORUM_CANCEL=1`): streams parallel SSE lanes and immediately
+    cancels slow stragglers (closing their upstream TCP sockets to free GPU lanes) as soon as ANY 2
+    clean, valid, confident candidates agree on the exact canonical action key.
+- Real-Time Loop / Rumination Guard (`LOOP_GUARD=1`):
+  * Monitors incoming `reasoning_content` SSE chunks in real time; aborts runaway repetition loops
+    immediately and retries once with a tighter soft thinking landing (`<= 12288`).
+- Prefix-Preserving Context Compaction (`CONTEXT_COMPACT=1`, `CONTEXT_WINDOW=262144`):
+  * Triggers ONLY above 85% context window or on HTTP 400 with `avail < 4096` reply tokens, preserving
+    `messages[0]`, `tools` schema, and the most recent 8 messages 100% verbatim while compacting old
+    bulky tool outputs to free ~48K chars (~16K tokens) — zero impact on normal KV cache hits.
 - Non-tool requests (math, coding, reasoning, QA, long-context):
-  * Isolated sandboxed `run_python` tool (python3 -I, stdlib+numpy+scipy+sympy+mpmath+pandas, 15s wall/12s CPU,
-    2 GiB RAM, clean env with zero secrets, Jupyter-style auto-print of final expression) automatically enabled
-    on short/medium reasoning requests (<40K chars).
+  * Isolated `run_python` tool automatically enabled on short/medium reasoning requests (<40K chars) when `CONSENSUS_PY_TOOL=1` (set `CONSENSUS_PY_TOOL=0` to disable host Python execution outside Docker).
   * Long-context prompts (>=40K chars) bypass tool injection so 32K/64K KV prompt caching stays 100% intact.
-  * Wave 1 (Universal N=2 Parallel): launches [52K, 62K] simultaneously (~1.05x latency on 8-stream 96GB GPU),
-    eliminating single-sample slips while early-stopping clean, confident 2/2 agreements.
-  * Wave 2 (+5 Parallel -> N=7, or +3 -> N=5 on longctx): fires on disagreement, cap-hit/panic/turn-cap,
-    ultra-long (>=25K), or DeepConf uncertainty (r_mean < -0.92 or r_tail512 < -1.10).
-  * Sharpened Relative DeepConf + Python-Verification Weighting:
-    clean natural traces weighted by exp(5.0 * (r_conf - max_r_conf)) * (0.85 + 0.15 * p_ans) * (1.35 if py_verified else 1.0),
-    while panic bailouts / turn-cap cutoffs get 0.25 and budget cap-hits get 0.15.
-  * Wave 3 (+8 Parallel -> N=15 DeepConf Resolution Wave): resolves contested splits without biased MCQ arbiters.
-  * Clean-Natural Deep Escape Hatch (2x 112K parallel): fires when zero non-panic natural completions converged.
-  * Free-form (key is None, e.g., Python coding): prefers compile-valid, Python-test-verified (`py_verified`)
-    clean natural drafts ranked by DeepConf, with conservative self-audit on >=8K drafts.
+  * 3-Wave DeepConf + Python-Verification Weighting + Clean-Natural Deep Escape Hatch.
 """
 import ast
 import concurrent.futures
 import hmac
+import http.client
 import http.server
 import json
 import math
 import os
+import queue
 import re
 import resource
+import socket
 import subprocess
 import sys
 import tempfile
 import threading
 import time
 import urllib.error
+import urllib.parse
 import urllib.request
 import uuid
+import zlib
 from collections import defaultdict
 from pathlib import Path
 
@@ -59,6 +61,13 @@ DEFAULT_CONSENSUS = E("DEFAULT_CONSENSUS", "1") != "0"
 TOOL_CONSENSUS_N = max(2, int(E("TOOL_CONSENSUS_N", "4")))
 TOOL_CONSENSUS_RTOK = int(E("TOOL_CONSENSUS_RTOK", "2500"))
 TOOL_CONSENSUS_ANSWER_MAX = int(E("TOOL_CONSENSUS_ANSWER_MAX", "8192"))
+TOOL_THINK_BUDGET = int(E("TOOL_THINK_BUDGET", "20480"))
+TOOL_QUORUM_CANCEL = E("TOOL_QUORUM_CANCEL", "1").lower() not in ("0", "false", "no", "off")
+
+LOOP_GUARD = E("LOOP_GUARD", "1").lower() not in ("0", "false", "no", "off")
+CONTEXT_COMPACT = E("CONTEXT_COMPACT", "1").lower() not in ("0", "false", "no", "off")
+CONTEXT_WINDOW = int(E("CONTEXT_WINDOW", "262144"))
+CONTEXT_COMPACT_CHAR_LIMIT = int(CONTEXT_WINDOW * 0.85 * 3.2)
 
 CONSENSUS_MAX_N = max(3, int(E("CONSENSUS_MAX_N", "7")))
 CONSENSUS_WAVE3_EXTRA = max(0, int(E("CONSENSUS_WAVE3_EXTRA", "8")))
@@ -76,6 +85,7 @@ CONSENSUS_LOWCONF_PROB = float(E("CONSENSUS_LOWCONF_PROB", "0.72"))
 CONSENSUS_DC_MEAN_THR = float(E("CONSENSUS_DC_MEAN_THR", "-0.92"))
 CONSENSUS_DC_TAIL_THR = float(E("CONSENSUS_DC_TAIL_THR", "-1.10"))
 CONSENSUS_DC_BETA = float(E("CONSENSUS_DC_BETA", "5.0"))
+CONSENSUS_PY_TOOL = E("CONSENSUS_PY_TOOL", "1").lower() not in ("0", "false", "no", "off")
 CONSENSUS_PY_BONUS = float(E("CONSENSUS_PY_BONUS", "1.35"))
 CONSENSUS_PY_MAX_TURNS = max(2, int(E("CONSENSUS_PY_MAX_TURNS", "6")))
 CONSENSUS_PY_TURN_BUDGET = int(E("CONSENSUS_PY_TURN_BUDGET", "24000"))
@@ -246,6 +256,9 @@ def _code_compiles(text: str) -> bool:
 
 
 _CTX_MAX_REPLY_RE = re.compile(r"request at most (\d+) reply tokens", re.I)
+_CTX_OVERFLOW_RE = re.compile(r"(?:leaves no room for a reply|exceeds the context window|context_length_exceeded)", re.I)
+_CTX_MAX_LEN_RE = re.compile(r"maximum context length is (\d+) tokens", re.I)
+_CTX_PROMPT_TOK_RE = re.compile(r"(?:rendered prompt|prompt) has (\d+) tokens", re.I)
 
 
 def _canon_obj(x):
@@ -315,6 +328,135 @@ def _canonicalize_request(body):
     return body, changed
 
 
+def _msg_content_len(m):
+    c = m.get("content")
+    total = 0
+    if isinstance(c, str):
+        total += len(c)
+    elif isinstance(c, list):
+        for p in c:
+            if isinstance(p, dict) and isinstance(p.get("text"), str):
+                total += len(p["text"])
+    r = m.get("reasoning_content") or m.get("reasoning")
+    if isinstance(r, str):
+        total += len(r)
+    for tc in (m.get("tool_calls") or []):
+        if isinstance(tc, dict):
+            fn = tc.get("function") or {}
+            if isinstance(fn.get("arguments"), str):
+                total += len(fn["arguments"])
+    return total
+
+
+def _estimate_prompt_chars(body):
+    if not isinstance(body, dict):
+        return 0
+    total = 0
+    for m in (body.get("messages") or []):
+        if isinstance(m, dict):
+            total += _msg_content_len(m)
+    tools = body.get("tools")
+    if tools:
+        try:
+            total += len(json.dumps(tools, ensure_ascii=False))
+        except Exception:
+            pass
+    return total
+
+
+def _compact_str(s: str, min_len: int = 3000, head: int = 1000, tail: int = 800):
+    if len(s) <= min_len:
+        return s, 0
+    removed = len(s) - (head + tail)
+    if removed <= 100:
+        return s, 0
+    marker = f"\n...[compacted {removed} chars to stay within 262K context]...\n"
+    new_s = s[:head] + marker + s[-tail:]
+    freed = max(0, len(s) - len(new_s))
+    return new_s, freed
+
+
+def _compact_context(body, target_free=48000, allow_second_pass=False):
+    """Prefix-preserving compaction of old bulky tool/user tool-result messages.
+    Preserves messages[0] (system), tools schema, and the most recent 8 messages 100% verbatim.
+    """
+    if not CONTEXT_COMPACT or not isinstance(body, dict):
+        return body, 0, 0
+    msgs = body.get("messages")
+    if not isinstance(msgs, list) or len(msgs) <= 9:
+        return body, 0, 0
+    end_idx = len(msgs) - 8
+    cur_msgs = list(msgs)
+    freed_total = 0
+    compacted_indices = set()
+
+    passes = [(3000, 1000, 800)]
+    if allow_second_pass:
+        passes.append((1200, 400, 300))
+
+    for min_len, head, tail in passes:
+        if freed_total >= target_free:
+            break
+        for i in range(1, end_idx):
+            if freed_total >= target_free:
+                break
+            m = cur_msgs[i]
+            if not isinstance(m, dict):
+                continue
+            if m.get("role") not in ("tool", "user"):
+                continue
+            c = m.get("content")
+            if isinstance(c, str):
+                if len(c) > min_len:
+                    nc, freed = _compact_str(c, min_len=min_len, head=head, tail=tail)
+                    if freed > 0:
+                        nm = dict(m)
+                        nm["content"] = nc
+                        cur_msgs[i] = nm
+                        freed_total += freed
+                        compacted_indices.add(i)
+            elif isinstance(c, list):
+                new_parts = None
+                msg_freed = 0
+                for j, part in enumerate(c):
+                    if isinstance(part, dict) and part.get("type") == "text" and isinstance(part.get("text"), str):
+                        txt = part["text"]
+                        if len(txt) > min_len:
+                            ntxt, freed = _compact_str(txt, min_len=min_len, head=head, tail=tail)
+                            if freed > 0:
+                                if new_parts is None:
+                                    new_parts = list(c)
+                                np = dict(part)
+                                np["text"] = ntxt
+                                new_parts[j] = np
+                                msg_freed += freed
+                if new_parts is not None:
+                    nm = dict(m)
+                    nm["content"] = new_parts
+                    cur_msgs[i] = nm
+                    freed_total += msg_freed
+                    compacted_indices.add(i)
+
+    if not compacted_indices:
+        return body, 0, 0
+    out = dict(body)
+    out["messages"] = cur_msgs
+    log(f"context-compact: freed {freed_total} chars across {len(compacted_indices)} old tool messages")
+    return out, freed_total, len(compacted_indices)
+
+
+def _maybe_compact_proactive(body):
+    """Compact ONLY when estimated prompt chars exceed 85% of CONTEXT_WINDOW (~710K chars for 262K)."""
+    if not CONTEXT_COMPACT or not isinstance(body, dict):
+        return body, False
+    est = _estimate_prompt_chars(body)
+    if est <= CONTEXT_COMPACT_CHAR_LIMIT:
+        return body, False
+    target = max(48000, est - CONTEXT_COMPACT_CHAR_LIMIT + 48000)
+    compacted, freed, _ = _compact_context(body, target_free=target)
+    return compacted, freed > 0
+
+
 def _clamp_reply_tokens_from_400(body, raw_text):
     """If upstream returned HTTP 400 because prompt+max_tokens > context_window, clamp reply tokens to available room."""
     if not isinstance(body, dict):
@@ -341,7 +483,416 @@ def _clamp_reply_tokens_from_400(body, raw_text):
     return clamped
 
 
-def upstream(path, body, auth, timeout=3600):
+def _calc_compact_target_chars(raw_text, avail=None):
+    m_max = _CTX_MAX_LEN_RE.search(raw_text or "")
+    m_ptok = _CTX_PROMPT_TOK_RE.search(raw_text or "")
+    ctx_win = int(m_max.group(1)) if m_max else CONTEXT_WINDOW
+    ptok = int(m_ptok.group(1)) if m_ptok else ((ctx_win - avail) if avail is not None else 0)
+    if ptok > 0:
+        tok_to_free = max(16384, ptok - (ctx_win - 16384))
+        return max(64000, tok_to_free * 4)
+    return 64000
+
+
+def _recover_from_400(body, raw_text, allow_compact=True):
+    """Recover from HTTP 400 context-window error:
+    - Compact on overflow ('leaves no room for a reply' / 'exceeds the context window' / 'context_length_exceeded')
+      OR when 'request at most N reply tokens' has avail < 4096.
+    - Otherwise clamp reply tokens when avail >= 4096.
+    """
+    if not isinstance(body, dict):
+        return None, False
+    txt = raw_text or ""
+    m = _CTX_MAX_REPLY_RE.search(txt)
+    is_overflow = bool(_CTX_OVERFLOW_RE.search(txt))
+    if not m and not is_overflow:
+        return None, False
+    avail = int(m.group(1)) if m else None
+    if allow_compact and CONTEXT_COMPACT and (is_overflow or (avail is not None and avail < 4096)):
+        target_free = _calc_compact_target_chars(txt, avail=avail)
+        compacted, freed, _ = _compact_context(body, target_free=target_free, allow_second_pass=True)
+        if freed > 0:
+            return compacted, True
+    if m:
+        clamped = _clamp_reply_tokens_from_400(body, txt)
+        if clamped is not None:
+            return clamped, False
+    return None, False
+
+
+def _detect_reasoning_loop(reas_tail: str) -> bool:
+    """Detect pathological repetition loops in the sliding window of reasoning_content.
+    Triggers if any non-whitespace 64-char chunk repeats >= 6 times in last 3,000 chars
+    OR last 1,500 chars has zlib compression ratio < 0.14.
+    """
+    if not reas_tail or len(reas_tail) < 384:
+        return False
+    win = reas_tail[-3000:]
+    if len(win) >= 1500:
+        tail_b = win[-1500:].encode("utf-8", "ignore")
+        if len(tail_b) >= 1500 and (len(zlib.compress(tail_b, 1)) / len(tail_b)) < 0.14:
+            return True
+    if len(win) >= 64 * 6:
+        seen = set()
+        limit = len(win) - 63
+        for i in range(0, limit, 16):
+            sub = win[i : i + 64]
+            if sub in seen:
+                continue
+            seen.add(sub)
+            if len("".join(sub.split())) < 32:
+                continue
+            if win.count(sub) >= 6:
+                return True
+    return False
+
+
+def _tail_from_parts(parts, max_chars=3000):
+    buf = []
+    n = 0
+    for p in reversed(parts):
+        buf.append(p)
+        n += len(p)
+        if n >= max_chars:
+            break
+    s = "".join(reversed(buf))
+    return s[-max_chars:] if len(s) > max_chars else s
+
+
+class CancelGroup:
+    """Coordinates instant cancellation of parallel upstream HTTP connections."""
+    def __init__(self):
+        self.event = threading.Event()
+        self._lock = threading.Lock()
+        self._conns = set()
+
+    def is_set(self):
+        return self.event.is_set()
+
+    def register(self, conn):
+        with self._lock:
+            if self.event.is_set():
+                self._close_conn(conn)
+                return False
+            self._conns.add(conn)
+            return True
+
+    def unregister(self, conn):
+        with self._lock:
+            self._conns.discard(conn)
+
+    @staticmethod
+    def _close_conn(conn):
+        try:
+            s = getattr(conn, "sock", None)
+            if s is not None:
+                try:
+                    s.shutdown(socket.SHUT_RDWR)
+                except Exception:
+                    pass
+                try:
+                    s.close()
+                except Exception:
+                    pass
+        except Exception:
+            pass
+        try:
+            conn.close()
+        except Exception:
+            pass
+
+    def cancel(self):
+        with self._lock:
+            self.event.set()
+            conns = list(self._conns)
+            self._conns.clear()
+        for conn in conns:
+            self._close_conn(conn)
+
+
+def _open_upstream_conn(timeout):
+    parsed = urllib.parse.urlsplit(UP)
+    host = parsed.hostname or "127.0.0.1"
+    if parsed.scheme == "https":
+        port = parsed.port or 443
+        conn = http.client.HTTPSConnection(host, port, timeout=timeout)
+    else:
+        port = parsed.port or 80
+        conn = http.client.HTTPConnection(host, port, timeout=timeout)
+    base_path = parsed.path.rstrip("/")
+    return conn, base_path
+
+
+def upstream_stream_collect(path, body, auth, timeout=3600, cancel_group=None, _loop_retry=False, _compact_retries=0):
+    """Call upstream using SSE streaming, supporting instant socket cancellation, real-time Loop-Guard,
+    and prefix-preserving Context Compaction + Context-Clamp on HTTP 400.
+    Returns (status_code, response_dict). Returns (499, {"cancelled": True}) when cancelled.
+    """
+    if cancel_group is not None and cancel_group.is_set():
+        return 499, {"cancelled": True}
+
+    req_body = dict(body)
+    req_body, _ = _maybe_compact_proactive(req_body)
+    req_body["stream"] = True
+    req_body["stream_options"] = {"include_usage": True}
+
+    data = json.dumps(req_body, ensure_ascii=False).encode("utf-8")
+    hdrs = {
+        "Authorization": auth or "",
+        "Content-Type": "application/json",
+        "Accept": "text/event-stream",
+        "Connection": "close",
+    }
+
+    conn, base_path = _open_upstream_conn(timeout)
+    loop_aborted = False
+    loop_chars = 0
+    sse_error = None
+    try:
+        conn.connect()
+        if cancel_group is not None and not cancel_group.register(conn):
+            return 499, {"cancelled": True}
+        conn.request("POST", base_path + path, body=data, headers=hdrs)
+        resp = conn.getresponse()
+        status = resp.status
+        ctype = (resp.getheader("Content-Type") or "").lower()
+
+        if status != 200:
+            raw = resp.read()
+            if cancel_group is not None:
+                cancel_group.unregister(conn)
+            conn.close()
+            if status == 400 and _compact_retries < 3:
+                recovered, did_compact = _recover_from_400(
+                    req_body, raw.decode(errors="replace"), allow_compact=(_compact_retries < 2)
+                )
+                if recovered is not None:
+                    return upstream_stream_collect(
+                        path,
+                        recovered,
+                        auth,
+                        timeout=timeout,
+                        cancel_group=cancel_group,
+                        _loop_retry=_loop_retry,
+                        _compact_retries=_compact_retries + 1,
+                    )
+            try:
+                return status, json.loads(raw)
+            except Exception:
+                return status, {"error": {"message": raw[:500].decode(errors="replace")}}
+
+        if "text/event-stream" not in ctype:
+            raw = resp.read()
+            parsed_json = json.loads(raw)
+            if isinstance(parsed_json, dict) and (isinstance(parsed_json.get("error"), dict) or parsed_json.get("object") == "error"):
+                sse_error = parsed_json
+            else:
+                return 200, parsed_json
+
+        cid = None
+        created = int(time.time())
+        model = req_body.get("model", "")
+        role = "assistant"
+        content_parts = []
+        reas_parts = []
+        reas_len = 0
+        last_loop_check = 0
+        finish_reason = None
+        usage_obj = None
+        lp_content = []
+        lp_reasoning = []
+        tc_map = {}
+
+        while sse_error is None:
+            if cancel_group is not None and cancel_group.is_set():
+                return 499, {"cancelled": True}
+            raw_line = resp.readline()
+            if not raw_line:
+                break
+            if cancel_group is not None and cancel_group.is_set():
+                return 499, {"cancelled": True}
+            line = raw_line.decode("utf-8", "replace").strip()
+            if not line or line.startswith(":"):
+                continue
+            if not line.startswith("data:"):
+                continue
+            payload = line[5:].strip()
+            if payload == "[DONE]":
+                break
+            try:
+                ev = json.loads(payload)
+            except Exception:
+                continue
+            if not isinstance(ev, dict):
+                continue
+            if isinstance(ev.get("error"), dict) or ev.get("object") == "error":
+                sse_error = ev
+                break
+            if ev.get("id") and not cid:
+                cid = ev["id"]
+            if ev.get("created"):
+                created = ev["created"]
+            if ev.get("model"):
+                model = ev["model"]
+            if isinstance(ev.get("usage"), dict):
+                usage_obj = ev["usage"]
+
+            choices = ev.get("choices") or []
+            if not choices:
+                continue
+            ch0 = choices[0] or {}
+            if ch0.get("finish_reason") is not None:
+                finish_reason = ch0["finish_reason"]
+
+            lp = ch0.get("logprobs")
+            if isinstance(lp, dict):
+                if isinstance(lp.get("content"), list):
+                    lp_content.extend(lp["content"])
+                r_lp = lp.get("reasoning_content") if isinstance(lp.get("reasoning_content"), list) else lp.get("reasoning")
+                if isinstance(r_lp, list):
+                    lp_reasoning.extend(r_lp)
+
+            delta = ch0.get("delta") or {}
+            if delta.get("role"):
+                role = delta["role"]
+            r_delta = delta.get("reasoning_content")
+            if r_delta is None:
+                r_delta = delta.get("reasoning")
+            if isinstance(r_delta, str) and r_delta:
+                reas_parts.append(r_delta)
+                reas_len += len(r_delta)
+                if LOOP_GUARD and (not _loop_retry) and reas_len >= 1500 and (reas_len - last_loop_check >= 256):
+                    last_loop_check = reas_len
+                    if _detect_reasoning_loop(_tail_from_parts(reas_parts, 3000)):
+                        loop_aborted = True
+                        loop_chars = reas_len
+                        break
+            c_delta = delta.get("content")
+            if isinstance(c_delta, str) and c_delta:
+                content_parts.append(c_delta)
+            tc_deltas = delta.get("tool_calls")
+            if isinstance(tc_deltas, list):
+                for pos, tcd in enumerate(tc_deltas):
+                    if not isinstance(tcd, dict):
+                        continue
+                    idx = tcd.get("index", pos)
+                    entry = tc_map.get(idx)
+                    if entry is None:
+                        entry = {
+                            "id": tcd.get("id") or f"call_{uuid.uuid4().hex[:12]}",
+                            "type": tcd.get("type") or "function",
+                            "function": {"name": "", "arguments": ""},
+                        }
+                        tc_map[idx] = entry
+                    else:
+                        if tcd.get("id"):
+                            entry["id"] = tcd["id"]
+                        if tcd.get("type"):
+                            entry["type"] = tcd["type"]
+                    fn = tcd.get("function") or {}
+                    if isinstance(fn.get("name"), str) and fn["name"]:
+                        entry["function"]["name"] += fn["name"]
+                    if isinstance(fn.get("arguments"), str) and fn["arguments"]:
+                        entry["function"]["arguments"] += fn["arguments"]
+
+        if loop_aborted or sse_error is not None:
+            CancelGroup._close_conn(conn)
+        else:
+            has_usage = bool(
+                isinstance(usage_obj, dict)
+                and ((usage_obj.get("prompt_tokens") or 0) > 0 or (usage_obj.get("completion_tokens") or 0) > 0)
+            )
+            has_payload = bool(content_parts or reas_parts or tc_map)
+            if (not has_usage) and (not has_payload):
+                return 502, {"error": {"message": "upstream SSE stream closed without choices"}}
+            msg = {"role": role, "content": "".join(content_parts)}
+            if reas_parts:
+                msg["reasoning_content"] = "".join(reas_parts)
+            if tc_map:
+                msg["tool_calls"] = [tc_map[k] for k in sorted(tc_map.keys())]
+            choice_out = {
+                "index": 0,
+                "message": msg,
+                "finish_reason": finish_reason or ("tool_calls" if tc_map else "stop"),
+            }
+            if lp_content or lp_reasoning:
+                lp_out = {}
+                if lp_content:
+                    lp_out["content"] = lp_content
+                if lp_reasoning:
+                    lp_out["reasoning_content"] = lp_reasoning
+                choice_out["logprobs"] = lp_out
+            out = {
+                "id": cid or ("chatcmpl-" + uuid.uuid4().hex),
+                "object": "chat.completion",
+                "created": created,
+                "model": model,
+                "choices": [choice_out],
+            }
+            if usage_obj is not None:
+                out["usage"] = usage_obj
+            return 200, out
+    except Exception as e:
+        if cancel_group is not None and cancel_group.is_set():
+            return 499, {"cancelled": True}
+        return 502, {"error": {"message": f"consensus proxy: upstream stream failed: {e}"}}
+    finally:
+        if cancel_group is not None:
+            cancel_group.unregister(conn)
+        try:
+            conn.close()
+        except Exception:
+            pass
+
+    if sse_error is not None:
+        if _compact_retries < 3:
+            recovered, _ = _recover_from_400(
+                req_body, json.dumps(sse_error, ensure_ascii=False), allow_compact=(_compact_retries < 2)
+            )
+            if recovered is not None:
+                return upstream_stream_collect(
+                    path,
+                    recovered,
+                    auth,
+                    timeout=timeout,
+                    cancel_group=cancel_group,
+                    _loop_retry=_loop_retry,
+                    _compact_retries=_compact_retries + 1,
+                )
+        err_status = 400
+        if isinstance(sse_error.get("error"), dict):
+            st = sse_error["error"].get("status") or sse_error["error"].get("status_code")
+            if isinstance(st, int) and 400 <= st <= 599:
+                err_status = st
+        return err_status, sse_error
+
+    if loop_aborted:
+        log(f"loop-guard: aborted runaway reasoning loop at {loop_chars} chars")
+        if cancel_group is not None and cancel_group.is_set():
+            return 499, {"cancelled": True}
+        retry_body = dict(body)
+        cur_tb = int(retry_body.get("thinking_budget") or 0)
+        new_tb = min(cur_tb if cur_tb > 0 else 16384, 12288)
+        mt = int(retry_body.get("max_tokens") or retry_body.get("max_completion_tokens") or 0)
+        if mt > 0 and new_tb >= mt:
+            new_tb = max(1024, mt - 1024)
+        retry_body["thinking_budget"] = new_tb
+        retry_body["answer_max"] = 8192
+        return upstream_stream_collect(
+            path,
+            retry_body,
+            auth,
+            timeout=timeout,
+            cancel_group=cancel_group,
+            _loop_retry=True,
+            _compact_retries=_compact_retries,
+        )
+    return 502, {"error": {"message": "consensus proxy: empty upstream stream"}}
+
+
+def upstream(path, body, auth, timeout=3600, _compact_retries=0):
+    if body is not None:
+        body, _ = _maybe_compact_proactive(body)
     data = json.dumps(body, ensure_ascii=False).encode() if body is not None else None
     hdrs = {"Authorization": auth or ""}
     if data is not None:
@@ -352,18 +903,10 @@ def upstream(path, body, auth, timeout=3600):
             return r.status, json.load(r)
     except urllib.error.HTTPError as e:
         raw = e.read()
-        if e.code == 400 and body is not None:
-            clamped = _clamp_reply_tokens_from_400(body, raw.decode(errors="replace"))
-            if clamped is not None:
-                req2 = urllib.request.Request(UP + path, json.dumps(clamped, ensure_ascii=False).encode(), hdrs)
-                try:
-                    with urllib.request.urlopen(req2, timeout=timeout) as r2:
-                        return r2.status, json.load(r2)
-                except urllib.error.HTTPError as e2:
-                    raw = e2.read()
-                    e = e2
-                except Exception as e2:
-                    return 502, {"error": {"message": f"consensus proxy: upstream retry failed: {e2}"}}
+        if e.code == 400 and body is not None and _compact_retries < 3:
+            recovered, _ = _recover_from_400(body, raw.decode(errors="replace"), allow_compact=(_compact_retries < 2))
+            if recovered is not None:
+                return upstream(path, recovered, auth, timeout=timeout, _compact_retries=_compact_retries + 1)
         try:
             return e.code, json.loads(raw)
         except Exception:
@@ -734,24 +1277,35 @@ def _canonicalize_tool_calls(tool_calls):
         return False, None
 
 
+def _is_quorum_clean(c):
+    return bool(
+        c.get("valid_action")
+        and c.get("natural")
+        and (not c.get("panic"))
+        and (not c.get("uncertain"))
+        and (c.get("key") is not None)
+    )
+
+
 def tool_consensus(body, base_model, auth, note):
-    """DeepConf-gated Adaptive Consensus for agentic tool-calling requests (caller supplies `tools`)."""
+    """DeepConf-gated Adaptive Consensus for agentic tool-calling requests with Quorum-2 Early-Cancellation."""
     t0 = time.time()
     caller_want_logprobs = bool(body.get("logprobs"))
     req = dict(body, model=base_model, stream=False)
     req.pop("stream_options", None)
+    req, _ = _maybe_compact_proactive(req)
 
     max_tok = int(req.get("max_tokens") or req.get("max_completion_tokens") or 0)
     req.pop("max_completion_tokens", None)
     explicit_tb = "thinking_budget" in req
     tool_tb = int(req["thinking_budget"]) if explicit_tb else (
-        min(max_tok - TOOL_CONSENSUS_ANSWER_MAX, 24576) if max_tok >= 24576 else 0
+        min(max_tok - TOOL_CONSENSUS_ANSWER_MAX, TOOL_THINK_BUDGET) if max_tok >= 24576 else 0
     )
     tool_choice = req.get("tool_choice")
     tools_allowed = tool_choice != "none"
     tools_required = tool_choice == "required" or isinstance(tool_choice, dict)
 
-    def _one_tool():
+    def _one_tool(cancel_group=None):
         r = dict(req)
         r.pop("seed", None)
         r["logprobs"] = True
@@ -759,7 +1313,10 @@ def tool_consensus(body, base_model, auth, note):
             r["thinking_budget"] = tool_tb
             if "answer_max" not in r:
                 r["answer_max"] = TOOL_CONSENSUS_ANSWER_MAX
-        code, j = upstream("/v1/chat/completions", r, auth)
+        code, j = upstream_stream_collect("/v1/chat/completions", r, auth, cancel_group=cancel_group)
+        if code in (400, 422) and "logprob" in str(j).lower() and not caller_want_logprobs:
+            r.pop("logprobs", None)
+            code, j = upstream_stream_collect("/v1/chat/completions", r, auth, cancel_group=cancel_group)
         if code != 200:
             return {"code": code, "j": j}
         ch = (j.get("choices") or [{}])[0]
@@ -822,6 +1379,8 @@ def tool_consensus(body, base_model, auth, note):
         return c1["code"], c1["j"]
     cands = [c1]
     mode = "tool_fast_path"
+    quorum_cancelled = False
+    quorum_grp = None
 
     fast_ok = (
         c1["valid_action"]
@@ -840,13 +1399,47 @@ def tool_consensus(body, base_model, auth, note):
             else ("no_tc" if (tools_allowed and not c1["tc_valid"]) else ("uncertain" if c1["uncertain"] else ("deep_think" if c1["rtok"] >= TOOL_CONSENSUS_RTOK else "capped_or_panic")))
         )
         note(f"tool turn escalated ({reason}, rtok={c1['rtok']}, dc={c1['r_mean']}) -> +{extra} parallel")
-        with concurrent.futures.ThreadPoolExecutor(max_workers=extra) as ex:
-            futs = [ex.submit(_one_tool) for _ in range(extra)]
-            for f in futs:
-                c = f.result()
-                if c["code"] == 200:
+
+        clean_by_key = defaultdict(list)
+        if TOOL_QUORUM_CANCEL and _is_quorum_clean(c1):
+            clean_by_key[c1["key"]].append(c1)
+
+        q = queue.Queue()
+        cg = CancelGroup() if TOOL_QUORUM_CANCEL else None
+        ex = concurrent.futures.ThreadPoolExecutor(max_workers=extra)
+
+        def _worker():
+            try:
+                res = _one_tool(cancel_group=cg)
+            except Exception as e:
+                res = {"code": 502, "j": {"error": {"message": f"worker error: {e}"}}}
+            q.put(res)
+
+        for _ in range(extra):
+            ex.submit(_worker)
+
+        try:
+            remaining = extra
+            while remaining > 0:
+                c = q.get()
+                remaining -= 1
+                if c.get("code") == 200:
                     cands.append(c)
-        mode = f"tool_deepconf:{reason}"
+                    if TOOL_QUORUM_CANCEL and _is_quorum_clean(c):
+                        clean_by_key[c["key"]].append(c)
+                        if len(clean_by_key[c["key"]]) >= 2:
+                            quorum_grp = list(clean_by_key[c["key"]])
+                            if remaining > 0:
+                                quorum_cancelled = True
+                                if cg is not None:
+                                    cg.cancel()
+                            break
+        finally:
+            if cg is not None and quorum_cancelled:
+                cg.cancel()
+            ex.shutdown(wait=not quorum_cancelled, cancel_futures=True)
+
+        mode = f"tool_quorum2:{reason}" if quorum_cancelled else f"tool_deepconf:{reason}"
 
     clean_confs = [_r_conf(c) for c in cands if c["valid_action"] and c["natural"] and (not c["panic"]) and _r_conf(c) is not None]
     max_rc = max(clean_confs) if clean_confs else None
@@ -865,29 +1458,40 @@ def tool_consensus(body, base_model, auth, note):
         else:
             c["weight"] = round(0.15 * tc_mult, 4)
 
-    by_key = defaultdict(list)
-    for idx, c in enumerate(cands):
-        by_key[c["key"] if c["key"] is not None else f"INVALID:{idx}"].append(c)
-
-    ranked = []
-    for k, grp in by_key.items():
-        wsum = round(sum(c["weight"] for c in grp), 4)
-        v_tc = sum(1 for c in grp if c["tc_valid"])
-        cln = sum(1 for c in grp if c["valid_action"] and c["natural"] and (not c["panic"]))
-        best_rc = max((_r_conf(c) for c in grp if _r_conf(c) is not None), default=-1.0)
-        best_c = max(
-            grp,
+    if quorum_cancelled and quorum_grp:
+        winner = max(
+            quorum_grp,
             key=lambda c: (
-                1 if c["tc_valid"] else 0,
-                1 if (c["valid_action"] and c["natural"] and not c["panic"]) else 0,
-                c["weight"],
+                _r_conf(c) if _r_conf(c) is not None else -9.0,
+                c["p_ans"] if c["p_ans"] is not None else 0.0,
                 -c["rtok"],
             ),
         )
-        ranked.append((wsum, v_tc, cln, best_rc, len(grp), -best_c["rtok"], k, best_c))
-    ranked.sort(reverse=True)
-    winner = ranked[0][7]
-    win_cnt = ranked[0][4]
+        win_cnt = len(quorum_grp)
+    else:
+        by_key = defaultdict(list)
+        for idx, c in enumerate(cands):
+            by_key[c["key"] if c["key"] is not None else f"INVALID:{idx}"].append(c)
+
+        ranked = []
+        for k, grp in by_key.items():
+            wsum = round(sum(c["weight"] for c in grp), 4)
+            v_tc = sum(1 for c in grp if c["tc_valid"])
+            cln = sum(1 for c in grp if c["valid_action"] and c["natural"] and (not c["panic"]))
+            best_rc = max((_r_conf(c) for c in grp if _r_conf(c) is not None), default=-1.0)
+            best_c = max(
+                grp,
+                key=lambda c: (
+                    1 if c["tc_valid"] else 0,
+                    1 if (c["valid_action"] and c["natural"] and not c["panic"]) else 0,
+                    c["weight"],
+                    -c["rtok"],
+                ),
+            )
+            ranked.append((wsum, v_tc, cln, best_rc, len(grp), -best_c["rtok"], k, best_c))
+        ranked.sort(reverse=True)
+        winner = ranked[0][7]
+        win_cnt = ranked[0][4]
 
     out = json.loads(json.dumps(winner["j"]))
     out["model"] = body["model"]
@@ -902,8 +1506,9 @@ def tool_consensus(body, base_model, auth, note):
         "completion_tokens_details": {"reasoning_tokens": sum(c["rtok"] for c in cands)},
     }
     out["consensus_meta"] = {
-        "version": "v5.4-tool",
+        "version": "v5.5-tool",
         "mode": mode,
+        "quorum_cancelled": quorum_cancelled,
         "n_samples": len(cands),
         "agreement": f"{win_cnt}/{len(cands)}",
         "cached_tokens": [c["cached_tokens"] for c in cands],
@@ -913,7 +1518,7 @@ def tool_consensus(body, base_model, auth, note):
         "wall_s": round(time.time() - t0, 2),
     }
     log(
-        f"tool_consensus: mode={mode} agree={win_cnt}/{len(cands)} n={len(cands)} "
+        f"tool_consensus: mode={mode} qcancel={int(quorum_cancelled)} agree={win_cnt}/{len(cands)} n={len(cands)} "
         f"ptok={[c['ptok'] for c in cands]} cached={[c['cached_tokens'] for c in cands]} "
         f"rtoks={[c['rtok'] for c in cands]} rm={[c['r_mean'] for c in cands]} "
         f"tc={[int(c['tc_valid']) for c in cands]} {round(time.time() - t0, 1)}s"
@@ -922,7 +1527,7 @@ def tool_consensus(body, base_model, auth, note):
 
 
 def consensus(body, auth, note):
-    """Adaptive Consensus v5.3: Default-On Agentic Tool DeepConf + Python-Verified 3-Wave DeepConf."""
+    """Adaptive Consensus v5.5: Default-On Quorum-2 Tool DeepConf + Python-Verified 3-Wave DeepConf."""
     t0 = time.time()
     base_model, _ = _resolve_model(str(body.get("model", "")))
     caller_want_logprobs = bool(body.get("logprobs"))
@@ -930,6 +1535,7 @@ def consensus(body, auth, note):
     req.pop("stream_options", None)
     if req.get("tools"):
         return tool_consensus(body, base_model, auth, note)
+    req, _ = _maybe_compact_proactive(req)
 
     max_tok = int(req.get("max_tokens") or req.get("max_completion_tokens") or 0)
     req.pop("max_completion_tokens", None)
@@ -943,7 +1549,8 @@ def consensus(body, auth, note):
 
     # Detect long-context upfront by character length so we NEVER break 32K/64K KV prompt caching with tool turns
     raw_prompt_chars = len(text_of(req.get("messages") or []))
-    enable_py = raw_prompt_chars < CONSENSUS_LONGCTX_CHARS
+    is_longctx_chars = raw_prompt_chars >= CONSENSUS_LONGCTX_CHARS
+    enable_py = CONSENSUS_PY_TOOL and (not is_longctx_chars)
 
     def _one(sb, max_tokens_override=None, is_escape=False, use_py=False):
         msgs = _inject_py_system(req.get("messages")) if use_py else json.loads(json.dumps(req.get("messages") or []))
@@ -997,10 +1604,11 @@ def consensus(body, auth, note):
                 r.pop("tools", None)
 
             r["logprobs"] = True
-            code, j = upstream("/v1/chat/completions", r, auth)
+            call_fn = upstream_stream_collect if LOOP_GUARD else upstream
+            code, j = call_fn("/v1/chat/completions", r, auth)
             if code in (400, 422) and not caller_want_logprobs:
                 r.pop("logprobs", None)
-                code, j = upstream("/v1/chat/completions", r, auth)
+                code, j = call_fn("/v1/chat/completions", r, auth)
             last_code, last_j = code, j
             if code != 200:
                 return {
@@ -1116,14 +1724,14 @@ def consensus(body, auth, note):
                     cands.append(c)
         return out_list
 
-    # Wave 1: Universal N=2 parallel (Python-verified on short/medium; pure closed-book on longctx)
-    note(f"wave 1: 2x parallel ({'py-verified' if enable_py else 'closed-book longctx'})")
+    # Wave 1: Universal N=2 parallel (Python-verified on short/medium when enabled; pure closed-book otherwise)
+    note(f"wave 1: 2x parallel ({'py-verified' if enable_py else ('closed-book longctx' if is_longctx_chars else 'closed-book')})")
     w1 = _fanout([focused_budget, deep_budget], use_py=enable_py)
     if not cands:
         err_c = w1[0]
         return err_c["code"], err_c["j"]
 
-    is_longctx = (not enable_py) or (max(c["ptok"] for c in cands) >= CONSENSUS_LONGCTX_PROMPT)
+    is_longctx = is_longctx_chars or (max(c["ptok"] for c in cands) >= CONSENSUS_LONGCTX_PROMPT)
     early_stopped_w1 = False
     wave3_used = False
     escape_used = False
@@ -1163,7 +1771,7 @@ def consensus(body, auth, note):
             else:
                 self_audit_status = "ok"
         chosen = best_ff
-        mode = f"ff_py_verified" if best_ff["py_verified"] else (f"self_audit_{self_audit_status}" if self_audit_status else "wave1_ff")
+        mode = "ff_py_verified" if best_ff["py_verified"] else (f"self_audit_{self_audit_status}" if self_audit_status else "wave1_ff")
         agreement = f"{sum(1 for c in cands if c['py_verified'])}/{len(cands)}py"
     else:
         # Keyed task (math / MCQ / JSON / long-ctx)
@@ -1174,7 +1782,6 @@ def consensus(body, auth, note):
         max_w1_tok = max(c["tok"] for c in cands)
         longctx_hesitated = is_longctx and (max_w1_tok >= CONSENSUS_LONGCTX_TRIGGER)
 
-        # If BOTH Wave-1 trajectories are clean, Python-verified, confident, and agree, trust them up to 35K tok!
         both_py = all(c["py_verified"] for c in cands)
         early_tok_cap = 35000 if both_py else CONSENSUS_EARLY2_MAX_TOK
         if both_clean and both_agree and (not any_uncertain) and (not any_low_p) and (not longctx_hesitated) and (max_w1_tok < early_tok_cap):
@@ -1261,7 +1868,7 @@ def consensus(body, auth, note):
         ),
     )
     out["consensus"] = {
-        "version": "5.4",
+        "version": "5.5",
         "n": len(cands),
         "mode": mode,
         "agreement": agreement,
@@ -1308,32 +1915,37 @@ class H(http.server.BaseHTTPRequestHandler):
         for k in ("Authorization", "Content-Type", "Accept"):
             if self.headers.get(k):
                 hdrs[k] = self.headers.get(k)
+        if parsed_body is not None:
+            compacted, did_proactive = _maybe_compact_proactive(parsed_body)
+            if did_proactive:
+                parsed_body = compacted
+                data = json.dumps(parsed_body, ensure_ascii=False).encode()
         req = urllib.request.Request(UP + self.path, data, hdrs, method=self.command)
         err_raw = None
-        try:
-            r = urllib.request.urlopen(req, timeout=3600)
-        except urllib.error.HTTPError as e:
-            r = e
-            err_raw = e.read()
-            if e.code == 400 and parsed_body is not None:
-                clamped = _clamp_reply_tokens_from_400(parsed_body, err_raw.decode(errors="replace"))
-                if clamped is not None:
-                    err_raw = None
-                    req2 = urllib.request.Request(
-                        UP + self.path,
-                        json.dumps(clamped, ensure_ascii=False).encode(),
-                        hdrs,
-                        method=self.command,
-                    )
-                    try:
-                        r = urllib.request.urlopen(req2, timeout=3600)
-                    except urllib.error.HTTPError as e2:
-                        r = e2
-                        err_raw = e2.read()
-                    except Exception as e2:
-                        return self.send_json(502, {"error": {"message": f"consensus proxy: upstream retry failed: {e2}"}})
-        except Exception as e:
-            return self.send_json(502, {"error": {"message": f"consensus proxy: {e}"}})
+        cur_body = parsed_body
+        r = None
+        for attempt in range(4):
+            try:
+                r = urllib.request.urlopen(req, timeout=3600)
+                err_raw = None
+                break
+            except urllib.error.HTTPError as e:
+                r = e
+                err_raw = e.read()
+                if e.code == 400 and cur_body is not None and attempt < 3:
+                    recovered, _ = _recover_from_400(cur_body, err_raw.decode(errors="replace"), allow_compact=(attempt < 2))
+                    if recovered is not None:
+                        cur_body = recovered
+                        req = urllib.request.Request(
+                            UP + self.path,
+                            json.dumps(cur_body, ensure_ascii=False).encode(),
+                            hdrs,
+                            method=self.command,
+                        )
+                        continue
+                break
+            except Exception as e:
+                return self.send_json(502, {"error": {"message": f"consensus proxy: {e}"}})
         status_code = r.status if hasattr(r, "status") else r.code
         self.send_response(status_code)
         if err_raw is not None:
@@ -1487,8 +2099,9 @@ class H(http.server.BaseHTTPRequestHandler):
 
 if __name__ == "__main__":
     log(
-        f"consensus_v5_proxy (v5.4) on {BIND}:{PORT} -> {UP} "
+        f"consensus_v5_proxy (v5.5) on {BIND}:{PORT} -> {UP} "
         f"(DEFAULT_CONSENSUS={int(DEFAULT_CONSENSUS)}, TOOL_N={TOOL_CONSENSUS_N}, TOOL_RTOK={TOOL_CONSENSUS_RTOK}, "
-        f"MAX_N={CONSENSUS_MAX_N}, W3=+{CONSENSUS_WAVE3_EXTRA}, PY_TURNS={CONSENSUS_PY_MAX_TURNS}, PY_BONUS={CONSENSUS_PY_BONUS}, BETA={CONSENSUS_DC_BETA})"
+        f"TOOL_TB={TOOL_THINK_BUDGET}, QUORUM_CANCEL={int(TOOL_QUORUM_CANCEL)}, LOOP_GUARD={int(LOOP_GUARD)}, "
+        f"CTX_COMPACT={int(CONTEXT_COMPACT)}@{CONTEXT_WINDOW}, MAX_N={CONSENSUS_MAX_N}, W3=+{CONSENSUS_WAVE3_EXTRA})"
     )
     http.server.ThreadingHTTPServer((BIND, PORT), H).serve_forever()
