@@ -1,0 +1,3416 @@
+diff --git a/zig/build/cuda.zig b/zig/build/cuda.zig
+index 99e6e3c..00b0043 100644
+--- a/zig/build/cuda.zig
++++ b/zig/build/cuda.zig
+@@ -334,6 +334,7 @@ pub fn hostTests(b: *std.Build, draft_ids: *std.Build.Module, build_options: *st
+     @import("drama3_host.zig").metal(b, mods.core, native_modules.api);
+     const safety = b.step("test-kv-safety-host", "Actual native KV startup budget and paged constructors under allocation/completion faults");
+     for ([_]*std.Build.Module{ native, mods.nemotron }) |m| safety.dependOn(&b.addRunArtifact(b.addTest(.{ .root_module = m, .filters = &.{"kv safety:"} })).step);
++    b.step("test-kv-ledger-host", "The CUDA host's KV ledger, shared-KV costs and stream count without a GPU").dependOn(&b.addRunArtifact(b.addTest(.{ .root_module = native, .filters = &.{ "kv ledger", "shared KV" } })).step);
+     b.step("test-cache-capacity-host", "Startup cache capacity facts and warnings without a GPU").dependOn(&b.addRunArtifact(b.addTest(.{ .root_module = native, .filters = &.{"cache capacity:"} })).step);
+     b.step("test-snap-fork-host", "CUDA prompt-cache rules: no fork marks unless a family sets snap_fork, its marks when it does").dependOn(&b.addRunArtifact(b.addTest(.{ .root_module = native, .filters = &.{"snap fork:"} })).step);
+     b.step("test-snap-hooks-host", "CUDA prompt-cache hooks: a family's spare, trim and reuses reach the store").dependOn(&b.addRunArtifact(b.addTest(.{ .root_module = native, .filters = &.{"snap hooks:"} })).step);
+diff --git a/zig/kernels/cuda/inkling2/attention.cu b/zig/kernels/cuda/inkling2/attention.cu
+index e15b3ce..7259b8d 100644
+--- a/zig/kernels/cuda/inkling2/attention.cu
++++ b/zig/kernels/cuda/inkling2/attention.cu
+@@ -24,6 +24,28 @@ struct Seg {
+     long long off;
+ };
+ 
++// Shared KV pages (TF_INKLING2_SHARED_KV) set s.pad on the whole caches' segments: bits 0-7 a scale row's floats
++// (scales [slots][ring][that], 0: [slots][kv][ring]), bit 8 the codes' rows head-interleaved ([slots][ring][kv][128],
++// else [slots][kv][ring][128]). Sliding segments keep 0: every index below is then today's.
++__device__ __forceinline__ bool headRows(const Seg& s) { return (s.pad & 256) != 0; }
++__device__ __forceinline__ size_t scaleBase(const Seg& s, int kv_heads, int ring, int h) {
++    const int sr = s.pad & 255;
++    return sr ? static_cast<size_t>(s.off) / (static_cast<size_t>(kv_heads) * kDim) * sr + h
++              : static_cast<size_t>(s.off) / kDim + static_cast<size_t>(h) * ring;
++}
++__device__ __forceinline__ size_t scaleStep(const Seg& s) { return (s.pad & 255) ? static_cast<size_t>(s.pad & 255) : 1; }
++// Key head h's first row and the distance between its consecutive rows, in cache elements.
++__device__ __forceinline__ size_t headBase(const Seg& s, int ring, int h) {
++    return static_cast<size_t>(s.off) + static_cast<size_t>(h) * (headRows(s) ? kDim : static_cast<size_t>(ring) * kDim);
++}
++__device__ __forceinline__ size_t keyStride(const Seg& s, int kv_heads) {
++    return headRows(s) ? static_cast<size_t>(kv_heads) * kDim : kDim;
++}
++// Row `pos` of key head h within its segment's slot, in rows of kDim.
++__device__ __forceinline__ size_t cellOf(const Seg& s, int kv_heads, int ring, int h, int pos) {
++    return headRows(s) ? static_cast<size_t>(pos % ring) * kv_heads + h : static_cast<size_t>(h) * ring + pos % ring;
++}
++
+ __device__ __forceinline__ float bf(uint16_t u) { return __uint_as_float(static_cast<uint32_t>(u) << 16); }
+ 
+ __device__ __forceinline__ uint16_t tobf(float f) { return __bfloat16_as_ushort(__float2bfloat16_rn(f)); }
+@@ -112,7 +134,7 @@ __device__ __forceinline__ void prepRow(const uint16_t* __restrict__ q_raw, cons
+         for (int i = 0; i < 4; ++i) x[i] *= r;
+     }
+     const Seg s = segs[rseg[row]];
+-    const size_t slot = static_cast<size_t>(h) * ring + pos % ring;
++    const size_t slot = cellOf(s, kv_heads, ring, h, pos);
+     if constexpr (KV8) {
+         float amax = 0.0f;
+         for (int i = 0; i < 4; ++i) {
+@@ -128,7 +150,7 @@ __device__ __forceinline__ void prepRow(const uint16_t* __restrict__ q_raw, cons
+         }
+         uint8_t* dst = reinterpret_cast<uint8_t*>(key ? kc : vc) + s.off + slot * kDim;
+         reinterpret_cast<uint32_t*>(dst)[lane] = word;
+-        if (lane == 0) (key ? ksc : vsc)[s.off / kDim + slot] = sc;
++        if (lane == 0) (key ? ksc : vsc)[scaleBase(s, kv_heads, ring, h) + static_cast<size_t>(pos % ring) * scaleStep(s)] = sc;
+     } else {
+         uint16_t* dst = (key ? kc : vc) + s.off + slot * kDim;
+         for (int i = 0; i < 4; ++i) dst[lane * 4 + i] = tobf(x[i]);
+@@ -234,7 +256,7 @@ __device__ __forceinline__ void prepConvRow(const uint16_t* __restrict__ q_raw,
+             for (int i = 0; i < 4; ++i) x[i] *= r;
+         }
+         const Seg s = segs[rseg[t]];
+-        const size_t slot = static_cast<size_t>(h) * ring + rpos[t] % ring;
++        const size_t slot = cellOf(s, kv_heads, ring, h, rpos[t]);
+         if constexpr (KV8) {
+             float amax = 0.0f;
+             for (int i = 0; i < 4; ++i) {
+@@ -250,7 +272,7 @@ __device__ __forceinline__ void prepConvRow(const uint16_t* __restrict__ q_raw,
+             }
+             uint8_t* dst = reinterpret_cast<uint8_t*>(key ? kc : vc) + s.off + slot * kDim;
+             reinterpret_cast<uint32_t*>(dst)[lane] = word;
+-            if (lane == 0) (key ? ksc : vsc)[s.off / kDim + slot] = sc;
++            if (lane == 0) (key ? ksc : vsc)[scaleBase(s, kv_heads, ring, h) + static_cast<size_t>(rpos[t] % ring) * scaleStep(s)] = sc;
+         } else {
+             uint16_t* dst = (key ? kc : vc) + s.off + slot * kDim;
+             for (int i = 0; i < 4; ++i) dst[lane * 4 + i] = tobf(x[i]);
+@@ -403,7 +425,8 @@ __device__ __forceinline__ void attnTile(const uint16_t* __restrict__ q, const u
+     float M[2] = {-INFINITY, -INFINITY}, L[2] = {0.0f, 0.0f};
+     if (FOLD)
+         for (int n = 0; n < 16; ++n) O[n][0] = O[n][1] = O[n][2] = O[n][3] = 0.0f;
+-    const size_t head_base = s.off + static_cast<size_t>(kvh) * ring * kDim;
++    const size_t head_base = headBase(s, ring, kvh), kst = keyStride(s, kv_heads);
++    const size_t sb = scaleBase(s, kv_heads, ring, kvh), ss = scaleStep(s);
+     const int step = FOLD ? kSub : b_hi - b_lo + 1;
+     for (int s_lo = b_lo; s_lo <= b_hi && s_lo <= tile_hi; s_lo += step) {
+         const int s_hi = s_lo + step - 1;
+@@ -487,22 +510,22 @@ __device__ __forceinline__ void attnTile(const uint16_t* __restrict__ q, const u
+                         const int key = e >> 3, col = (e & 7) * 16;
+                         const int kp = kt + key;
+                         const bool in = kp >= k_lo && kp <= k_hi;
+-                        const size_t at = in ? head_base + (slot0 + key) * kDim + col : head_base;
++                        const size_t at = in ? head_base + (slot0 + key) * kst + col : head_base;
+                         tf_common::cp16z(st + key * kDim + col, reinterpret_cast<const uint8_t*>(kc) + at, in);
+                         tf_common::cp16z(st + kCodes + key * kDim + col, reinterpret_cast<const uint8_t*>(vc) + at, in);
+                     }
+                     if (threadIdx.x < 2 * (kKeys / 4)) {  // a row's scale each: 16 rows a 16-byte copy, K then V
+                         const int side = threadIdx.x / (kKeys / 4), q4 = threadIdx.x % (kKeys / 4);
+                         float* dst = reinterpret_cast<float*>(st + 2 * kCodes) + side * kKeys + q4 * 4;
+-                        const float* src = (side ? vsc : ksc) + head_base / kDim + slot0 + q4 * 4;
++                        const float* src = (side ? vsc : ksc) + sb + (slot0 + q4 * 4) * ss;
+                         bool in = true;
+                         for (int u = 0; u < 4; ++u) in = in && kt + q4 * 4 + u >= k_lo && kt + q4 * 4 + u <= k_hi;
+-                        if (in) {
++                        if (in && ss == 1) {
+                             tf_common::cp16z(dst, src, true);
+                         } else {
+                             for (int u = 0; u < 4; ++u) {
+                                 const int kp = kt + q4 * 4 + u;
+-                                dst[u] = kp >= k_lo && kp <= k_hi ? src[u] : 0.0f;
++                                dst[u] = kp >= k_lo && kp <= k_hi ? src[u * ss] : 0.0f;
+                             }
+                         }
+                     }
+@@ -513,7 +536,7 @@ __device__ __forceinline__ void attnTile(const uint16_t* __restrict__ q, const u
+                         const int key = e >> 4, col = (e & 15) * 8;
+                         const int kp = kt + key;
+                         const bool in = kp >= k_lo && kp <= k_hi;
+-                        const size_t at = in ? head_base + (slot0 + key) * kDim + col : head_base;
++                        const size_t at = in ? head_base + (slot0 + key) * kst + col : head_base;
+                         tf_common::cp16z(kd + key * kPad + col, kc + at, in);
+                         tf_common::cp16z(vd + key * kPad + col, vc + at, in);
+                     }
+@@ -553,10 +576,10 @@ __device__ __forceinline__ void attnTile(const uint16_t* __restrict__ q, const u
+                     const int kp = kt + key;
+                     uint4 kv = make_uint4(0, 0, 0, 0), vv = make_uint4(0, 0, 0, 0);
+                     if (kp >= k_lo && kp <= k_hi) {
+-                        const size_t at = head_base + (slot0 + key) * kDim + col;
++                        const size_t at = head_base + (slot0 + key) * kst + col;
+                         if constexpr (KV8) {
+-                            kv = deq8(*reinterpret_cast<const uint2*>(reinterpret_cast<const uint8_t*>(kc) + at), ksc[at / kDim]);
+-                            vv = deq8(*reinterpret_cast<const uint2*>(reinterpret_cast<const uint8_t*>(vc) + at), vsc[at / kDim]);
++                            kv = deq8(*reinterpret_cast<const uint2*>(reinterpret_cast<const uint8_t*>(kc) + at), ksc[sb + (slot0 + key) * ss]);
++                            vv = deq8(*reinterpret_cast<const uint2*>(reinterpret_cast<const uint8_t*>(vc) + at), vsc[sb + (slot0 + key) * ss]);
+                         } else {
+                             kv = *reinterpret_cast<const uint4*>(kc + at);
+                             vv = *reinterpret_cast<const uint4*>(vc + at);
+diff --git a/zig/kernels/cuda/inkling2/ops.cu b/zig/kernels/cuda/inkling2/ops.cu
+index 0c9ff09..d0f030e 100644
+--- a/zig/kernels/cuda/inkling2/ops.cu
++++ b/zig/kernels/cuda/inkling2/ops.cu
+@@ -47,13 +47,27 @@ extern "C" __global__ void __launch_bounds__(256) tf_ink2_embed(const int* __res
+                                                                const uint16_t* __restrict__ w, uint16_t* __restrict__ out,
+                                                                int C, float eps) {
+     __shared__ float sh[32];
++    // the row, read once in 16-byte pieces (TF_INKLING2_EMBED_HOST: the table is host memory, read over PCIe, where
++    // 2-byte reads waste most of each transfer); the sums below keep their per-thread order, so the same bits
++    __shared__ __align__(16) uint16_t er[8192];
+     const size_t row = blockIdx.x;
+     const uint16_t* e = table + static_cast<size_t>(ids[row]) * C;
++    const bool held = C <= 8192;
++    const bool wide = held && C % 8 == 0 && (reinterpret_cast<uintptr_t>(e) & 15) == 0;
++    if (wide) {
++        for (int i = threadIdx.x; i < C / 8; i += blockDim.x)
++            reinterpret_cast<uint4*>(er)[i] = reinterpret_cast<const uint4*>(e)[i];
++        __syncthreads();
++    }
+     float s[1] = {0.0f};
+-    for (int c = threadIdx.x; c < C; c += blockDim.x) s[0] += bf(e[c]) * bf(e[c]);
++    for (int c = threadIdx.x; c < C; c += blockDim.x) {
++        const uint16_t v = wide ? er[c] : e[c];
++        if (held && !wide) er[c] = v;
++        s[0] += bf(v) * bf(v);
++    }
+     blockSums<1>(s, sh);
+     const float r = rsqrtf(s[0] / C + eps);
+-    for (int c = threadIdx.x; c < C; c += blockDim.x) out[row * C + c] = tobf(bf(w[c]) * (bf(e[c]) * r));
++    for (int c = threadIdx.x; c < C; c += blockDim.x) out[row * C + c] = tobf(bf(w[c]) * (bf(held ? er[c] : e[c]) * r));
+ }
+ 
+ // The block attention-residual mix (Inkling2BlockAttentionResidual) and the norm after it, per row and query.
+@@ -1175,6 +1189,26 @@ extern "C" __global__ void __launch_bounds__(256) tf_ink2_vis_splice(
+     for (int c = threadIdx.x; c < H; c += blockDim.x) d[c] = s[c];
+ }
+ 
++// TF_INKLING2_PROMPT_RING: rows [from, from + n) of a slot's sliding caches between its decode rings and the one prompt
++// set, every visit's K and V (codes or bf16 rows, then fp8 scales) in one launch. Entry e: dec[e] holds [slots][kv][rd]
++// rows of width[e] bytes, pro[e] [kv][rp]; `in` copies dec -> pro. Grid: x = entry, y = head; 32-bit words.
++extern "C" __global__ void __launch_bounds__(256) tf_ink2_slide_copy(const unsigned long long* __restrict__ dec,
++                                                                     const unsigned long long* __restrict__ pro,
++                                                                     const int* __restrict__ width, int kv, int rd,
++                                                                     int rp, int slot, int from, int n, int in) {
++    const int e = blockIdx.x, h = blockIdx.y;
++    const int words = width[e] / 4;
++    uint32_t* d = reinterpret_cast<uint32_t*>(dec[e] + (static_cast<size_t>(slot) * kv + h) * rd * width[e]);
++    uint32_t* q = reinterpret_cast<uint32_t*>(pro[e] + static_cast<size_t>(h) * rp * width[e]);
++    for (int i = threadIdx.x; i < n * words; i += blockDim.x) {
++        const int p = from + i / words, c = i % words;
++        uint32_t* a = d + static_cast<size_t>(p % rd) * words + c;
++        uint32_t* b = q + static_cast<size_t>(p % rp) * words + c;
++        if (in) *b = *a;
++        else *a = *b;
++    }
++}
++
+ // ---- The target head on pico's exactly coded 12-bit bf16x weights (TF_INKLING2_HEAD_BF16X, inkling2/bf16x.cuh).
+ #include "inkling2/bf16x.cuh"
+ 
+diff --git a/zig/kernels/cuda/inkling2/prompt_attention.cu b/zig/kernels/cuda/inkling2/prompt_attention.cu
+index 0efd86b..d97554f 100644
+--- a/zig/kernels/cuda/inkling2/prompt_attention.cu
++++ b/zig/kernels/cuda/inkling2/prompt_attention.cu
+@@ -28,6 +28,28 @@ struct Seg {
+     long long off;
+ };
+ 
++// Shared KV pages (TF_INKLING2_SHARED_KV) set s.pad on the whole caches' segments: bits 0-7 a scale row's floats
++// (scales [slots][ring][that], 0: [slots][kv][ring]), bit 8 the codes' rows head-interleaved ([slots][ring][kv][128],
++// else [slots][kv][ring][128]). Sliding segments keep 0: every index below is then today's.
++__device__ __forceinline__ bool headRows(const Seg& s) { return (s.pad & 256) != 0; }
++__device__ __forceinline__ size_t scaleBase(const Seg& s, int kv_heads, int ring, int h) {
++    const int sr = s.pad & 255;
++    return sr ? static_cast<size_t>(s.off) / (static_cast<size_t>(kv_heads) * kDim) * sr + h
++              : static_cast<size_t>(s.off) / kDim + static_cast<size_t>(h) * ring;
++}
++__device__ __forceinline__ size_t scaleStep(const Seg& s) { return (s.pad & 255) ? static_cast<size_t>(s.pad & 255) : 1; }
++// Key head h's first row and the distance between its consecutive rows, in cache elements.
++__device__ __forceinline__ size_t headBase(const Seg& s, int ring, int h) {
++    return static_cast<size_t>(s.off) + static_cast<size_t>(h) * (headRows(s) ? kDim : static_cast<size_t>(ring) * kDim);
++}
++__device__ __forceinline__ size_t keyStride(const Seg& s, int kv_heads) {
++    return headRows(s) ? static_cast<size_t>(kv_heads) * kDim : kDim;
++}
++// Row `pos` of key head h within its segment's slot, in rows of kDim.
++__device__ __forceinline__ size_t cellOf(const Seg& s, int kv_heads, int ring, int h, int pos) {
++    return headRows(s) ? static_cast<size_t>(pos % ring) * kv_heads + h : static_cast<size_t>(h) * ring + pos % ring;
++}
++
+ __device__ __forceinline__ float bf(uint16_t u) { return __uint_as_float(static_cast<uint32_t>(u) << 16); }
+ 
+ __device__ __forceinline__ uint16_t tobf(float f) { return __bfloat16_as_ushort(__float2bfloat16_rn(f)); }
+@@ -97,7 +119,7 @@ constexpr int kRawStageBytes = 2 * kRawTileBytes; // 16384 bytes
+ __device__ __forceinline__ void loadRaw8(uint16_t* smem, int st, const uint16_t* __restrict__ kc,
+                                          const uint16_t* __restrict__ vc, size_t head_base, int ring, int kt,
+                                          int k_lo, int k_hi, const float* __restrict__ ksc,
+-                                         const float* __restrict__ vsc, int nst = kStages) {
++                                         const float* __restrict__ vsc, size_t sb, size_t ss, size_t kst, int nst = kStages) {
+     uint8_t* raw = reinterpret_cast<uint8_t*>(smem + kStage) + st * kRawStageBytes;
+     uint8_t* rk = raw;
+     uint8_t* rv = raw + kRawTileBytes;
+@@ -109,7 +131,7 @@ __device__ __forceinline__ void loadRaw8(uint16_t* smem, int st, const uint16_t*
+         const int key = e >> 3, col = (e & 7) * 16;
+         const int kp = kt + key;
+         const bool in = kp >= k_lo && kp <= k_hi;
+-        const size_t at = in ? head_base + (slot0 + key) * kDim + col : head_base;
++        const size_t at = in ? head_base + (slot0 + key) * kst + col : head_base;
+         tf_common::cp16z(rk + key * kDim + col, k8 + at, in);
+         tf_common::cp16z(rv + key * kDim + col, v8 + at, in);
+     }
+@@ -117,7 +139,7 @@ __device__ __forceinline__ void loadRaw8(uint16_t* smem, int st, const uint16_t*
+         const int key = threadIdx.x;
+         const int kp = kt + key;
+         const bool in = kp >= k_lo && kp <= k_hi;
+-        const size_t sidx = (head_base + (slot0 + key) * kDim) / kDim;
++        const size_t sidx = sb + (slot0 + key) * ss;
+         sc_buf[key] = in ? ksc[sidx] : 0.0f;
+         sc_buf[kKeys + key] = in ? vsc[sidx] : 0.0f;
+     }
+@@ -146,18 +168,18 @@ template <bool KV8>
+ __device__ __forceinline__ void loadTile(uint16_t* ks, uint16_t* vs, const uint16_t* __restrict__ kc,
+                                          const uint16_t* __restrict__ vc, size_t head_base, int ring, int kt,
+                                          int k_lo, int k_hi, const float* __restrict__ ksc,
+-                                         const float* __restrict__ vsc) {
++                                         const float* __restrict__ vsc, size_t sb, size_t ss, size_t kst) {
+     const size_t slot0 = static_cast<size_t>(kt % ring);
+     for (int e = threadIdx.x; e < kKeys * (kDim / 8); e += kThreads) {
+         const int key = e >> 4, col = (e & 15) * 8;
+         const int kp = kt + key;
+         const bool in = kp >= k_lo && kp <= k_hi;
+-        const size_t at = in ? head_base + (slot0 + key) * kDim + col : head_base;
++        const size_t at = in ? head_base + (slot0 + key) * kst + col : head_base;
+         if constexpr (KV8) {
+             uint4 kv = make_uint4(0, 0, 0, 0), vv = make_uint4(0, 0, 0, 0);
+             if (in) {
+-                kv = deq8(*reinterpret_cast<const uint2*>(reinterpret_cast<const uint8_t*>(kc) + at), ksc[at / kDim]);
+-                vv = deq8(*reinterpret_cast<const uint2*>(reinterpret_cast<const uint8_t*>(vc) + at), vsc[at / kDim]);
++                kv = deq8(*reinterpret_cast<const uint2*>(reinterpret_cast<const uint8_t*>(kc) + at), ksc[sb + (slot0 + key) * ss]);
++                vv = deq8(*reinterpret_cast<const uint2*>(reinterpret_cast<const uint8_t*>(vc) + at), vsc[sb + (slot0 + key) * ss]);
+             }
+             *reinterpret_cast<uint4*>(ks + piece(key, e & 15)) = kv;
+             *reinterpret_cast<uint4*>(vs + piece(key, e & 15)) = vv;
+@@ -390,7 +412,8 @@ __device__ __forceinline__ void promptTile(const uint16_t* __restrict__ q, const
+     float O[16][4];
+     float M[2] = {-INFINITY, -INFINITY}, L[2] = {0.0f, 0.0f};
+     for (int n = 0; n < 16; ++n) O[n][0] = O[n][1] = O[n][2] = O[n][3] = 0.0f;
+-    const size_t head_base = s.off + static_cast<size_t>(kvh) * ring * kDim;
++    const size_t head_base = headBase(s, ring, kvh), kst = keyStride(s, kv_heads);
++    const size_t sb = scaleBase(s, kv_heads, ring, kvh), ss = scaleStep(s);
+     // ldmatrix lanes: K rows 8j + (lane & 7), pieces 2k + lane / 8; V rows 16u + lane % 16, pieces n + lane / 16
+     const int k_row = lane & 7, k_pc = lane >> 3;
+     const int v_row = lane & 15, v_pc = lane >> 4;
+@@ -398,8 +421,8 @@ __device__ __forceinline__ void promptTile(const uint16_t* __restrict__ q, const
+     const uint16_t* v16 = vc;
+     for (int st = 0; st < NS - 1; ++st) {
+         if (st < n_tiles) {
+-            if constexpr (ASYNC8) loadRaw8(smem, st, k16, v16, head_base, ring, b_lo + st * kKeys, b_lo, k_hi, ksc, vsc, NS);
+-            else loadTile<KV8>(smem + st * kStage, smem + st * kStage + kTile, k16, v16, head_base, ring, b_lo + st * kKeys, b_lo, k_hi, ksc, vsc);
++            if constexpr (ASYNC8) loadRaw8(smem, st, k16, v16, head_base, ring, b_lo + st * kKeys, b_lo, k_hi, ksc, vsc, sb, ss, kst, NS);
++            else loadTile<KV8>(smem + st * kStage, smem + st * kStage + kTile, k16, v16, head_base, ring, b_lo + st * kKeys, b_lo, k_hi, ksc, vsc, sb, ss, kst);
+         } else tf_common::cp_commit();
+     }
+     for (int it = 0; it < n_tiles; ++it) {
+@@ -415,12 +438,12 @@ __device__ __forceinline__ void promptTile(const uint16_t* __restrict__ q, const
+         if constexpr (ASYNC8) {
+             deqRaw8(smem, it % NS, NS);
+             __syncthreads();
+-            if (it + NS - 1 < n_tiles) loadRaw8(smem, (it + NS - 1) % NS, k16, v16, head_base, ring, kt + (NS - 1) * kKeys, b_lo, k_hi, ksc, vsc, NS);
++            if (it + NS - 1 < n_tiles) loadRaw8(smem, (it + NS - 1) % NS, k16, v16, head_base, ring, kt + (NS - 1) * kKeys, b_lo, k_hi, ksc, vsc, sb, ss, kst, NS);
+             else tf_common::cp_commit();
+         } else {
+             if (it + NS - 1 < n_tiles) {
+                 uint16_t* nx = smem + ((it + NS - 1) % NS) * kStage;
+-                loadTile<KV8>(nx, nx + kTile, k16, v16, head_base, ring, kt + (NS - 1) * kKeys, b_lo, k_hi, ksc, vsc);
++                loadTile<KV8>(nx, nx + kTile, k16, v16, head_base, ring, kt + (NS - 1) * kKeys, b_lo, k_hi, ksc, vsc, sb, ss, kst);
+             } else {
+                 tf_common::cp_commit();
+             }
+@@ -600,7 +623,8 @@ __device__ __forceinline__ void slideTile(const uint16_t* __restrict__ q, const
+     float O[16][4];  // the merge's running o, ll and mm a row
+     float MM[2] = {-INFINITY, -INFINITY}, LL[2] = {0.0f, 0.0f};
+     for (int n = 0; n < 16; ++n) O[n][0] = O[n][1] = O[n][2] = O[n][3] = 0.0f;
+-    const size_t head_base = s.off + static_cast<size_t>(kvh) * ring * kDim;
++    const size_t head_base = headBase(s, ring, kvh), kst = keyStride(s, kv_heads);
++    const size_t sb = scaleBase(s, kv_heads, ring, kvh), ss = scaleStep(s);
+     const int k_row = lane & 7, k_pc = lane >> 3;
+     const int v_row = lane & 15, v_pc = lane >> 4;
+     // the block's 64-key tiles, chunk by chunk: tile it is chunk c's keys [kt, kt + 63]
+@@ -619,9 +643,9 @@ __device__ __forceinline__ void slideTile(const uint16_t* __restrict__ q, const
+         if (st < n_tiles) {
+             int c, kt;
+             at(st, c, kt);
+-            if constexpr (ASYNC8) loadRaw8(smem, st, kc, vc, head_base, ring, kt, max(c * chunk, tile_lo), min(c * chunk + chunk - 1, tile_hi), ksc, vsc, NS);
++            if constexpr (ASYNC8) loadRaw8(smem, st, kc, vc, head_base, ring, kt, max(c * chunk, tile_lo), min(c * chunk + chunk - 1, tile_hi), ksc, vsc, sb, ss, kst, NS);
+             else loadTile<KV8>(smem + st * kStage, smem + st * kStage + kTile, kc, vc, head_base, ring, kt,
+-                               max(c * chunk, tile_lo), min(c * chunk + chunk - 1, tile_hi), ksc, vsc);
++                               max(c * chunk, tile_lo), min(c * chunk + chunk - 1, tile_hi), ksc, vsc, sb, ss, kst);
+         } else {
+             tf_common::cp_commit();
+         }
+@@ -643,7 +667,7 @@ __device__ __forceinline__ void slideTile(const uint16_t* __restrict__ q, const
+                 int c2, kt2;
+                 at(it + NS - 1, c2, kt2);
+                 loadRaw8(smem, (it + NS - 1) % NS, kc, vc, head_base, ring, kt2, max(c2 * chunk, tile_lo),
+-                         min(c2 * chunk + chunk - 1, tile_hi), ksc, vsc, NS);
++                         min(c2 * chunk + chunk - 1, tile_hi), ksc, vsc, sb, ss, kst, NS);
+             } else {
+                 tf_common::cp_commit();
+             }
+@@ -653,7 +677,7 @@ __device__ __forceinline__ void slideTile(const uint16_t* __restrict__ q, const
+                 at(it + NS - 1, c2, kt2);
+                 uint16_t* nx = smem + ((it + NS - 1) % NS) * kStage;
+                 loadTile<KV8>(nx, nx + kTile, kc, vc, head_base, ring, kt2, max(c2 * chunk, tile_lo),
+-                              min(c2 * chunk + chunk - 1, tile_hi), ksc, vsc);
++                              min(c2 * chunk + chunk - 1, tile_hi), ksc, vsc, sb, ss, kst);
+             } else {
+                 tf_common::cp_commit();
+             }
+@@ -1022,7 +1046,8 @@ __device__ __forceinline__ void fa2Tile(const uint16_t* __restrict__ q, const ui
+     for (int i = 0; i < 16; ++i) o[i][0] = o[i][1] = o[i][2] = o[i][3] = 0.0f;
+     float mrow[2] = {-INFINITY, -INFINITY}, lrow[2] = {0.0f, 0.0f};
+ 
+-    const size_t head_base = s.off + static_cast<size_t>(kvh) * ring * kDim;
++    const size_t head_base = headBase(s, ring, kvh), kst = keyStride(s, kv_heads);
++    const size_t sc0 = scaleBase(s, kv_heads, ring, kvh), scs = scaleStep(s);
+     uint8_t* sb = reinterpret_cast<uint8_t*>(smem);
+     uint16_t* tw = reinterpret_cast<uint16_t*>(sb + kTOff) + warp * 16 * kTStride;
+     const int par = g & 1;
+@@ -1039,7 +1064,7 @@ __device__ __forceinline__ void fa2Tile(const uint16_t* __restrict__ q, const ui
+             const int key = e >> 4, cc = e & 15;
+             const int kp = n0 + key;
+             const bool in = kp >= lo_key && kp <= hi_key;
+-            const size_t at = in ? head_base + (slot0 + key) * kDim + cc * 8 : head_base;
++            const size_t at = in ? head_base + (slot0 + key) * kst + cc * 8 : head_base;
+             tf_common::cp16z(ks + piece(key, cc), kc + at, in);
+             tf_common::cp16z(vs + piece(key, cc), vc + at, in);
+         }
+@@ -1061,7 +1086,7 @@ __device__ __forceinline__ void fa2Tile(const uint16_t* __restrict__ q, const ui
+             const int key = e >> 3, col = (e & 7) * 16;
+             const int kp = n0 + key;
+             const bool in = kp >= lo_key && kp <= hi_key;
+-            const size_t at = in ? head_base + (slot0 + key) * kDim + col : head_base;
++            const size_t at = in ? head_base + (slot0 + key) * kst + col : head_base;
+             tf_common::cp16z(rk + key * kDim + col, k8 + at, in);
+             tf_common::cp16z(rv + key * kDim + col, v8 + at, in);
+         }
+@@ -1069,7 +1094,7 @@ __device__ __forceinline__ void fa2Tile(const uint16_t* __restrict__ q, const ui
+             const int key = threadIdx.x & (kKeys - 1);
+             const int kp = n0 + key;
+             const bool in = kp >= lo_key && kp <= hi_key;
+-            const size_t si = in ? head_base / kDim + slot0 + key : 0;
++            const size_t si = in ? sc0 + (slot0 + key) * scs : 0;
+             cp4z(scb + threadIdx.x, (threadIdx.x < kKeys ? ksc : vsc) + si, in);
+         }
+         tf_common::cp_commit();
+@@ -1321,7 +1346,7 @@ TF_INK2_FA2(tf_ink2_fa2_prompt8p, true, false, true)
+ extern "C" __global__ void tf_ink2_kv8_expand(const uint8_t* __restrict__ kc, const uint8_t* __restrict__ vc,
+                                               const float* __restrict__ ksc, const float* __restrict__ vsc,
+                                               uint16_t* __restrict__ ko, uint16_t* __restrict__ vo, long long off,
+-                                              int ring, int sring, int keys, int kv_heads) {
++                                              int ring, int sring, int keys, int kv_heads, int pad) {
+     const long long per = static_cast<long long>(keys) * (ink2p::kDim / 16);
+     const long long i = static_cast<long long>(blockIdx.x) * blockDim.x + threadIdx.x;
+     if (i >= per * kv_heads) return;
+@@ -1329,10 +1354,17 @@ extern "C" __global__ void tf_ink2_kv8_expand(const uint8_t* __restrict__ kc, co
+     const long long r = i - kvh * per;
+     const int key = static_cast<int>(r >> 3), col = static_cast<int>(r & 7) * 16;
+     const bool v = blockIdx.y != 0;
+-    const size_t src = static_cast<size_t>(off) + (static_cast<size_t>(kvh) * ring + key) * ink2p::kDim;
+-    const size_t dst = (static_cast<size_t>(kvh) * sring + key) * ink2p::kDim + col;
++    // `pad` the segment's Seg.pad: the shared KV layouts (head-interleaved rows, scale planes); the scratch keeps the
++    // rows' layout, so the FA2 launch reads it through the same segment.
++    const bool hr = (pad & 256) != 0;
++    const int sr = pad & 255;
++    const size_t cell = hr ? static_cast<size_t>(key) * kv_heads + kvh : static_cast<size_t>(kvh) * ring + key;
++    const size_t src = static_cast<size_t>(off) + cell * ink2p::kDim;
++    const size_t dst = (hr ? static_cast<size_t>(key) * kv_heads + kvh : static_cast<size_t>(kvh) * sring + key) * ink2p::kDim + col;
++    const size_t si = sr ? static_cast<size_t>(off) / (static_cast<size_t>(kv_heads) * ink2p::kDim) * sr + kvh + static_cast<size_t>(key) * sr
++                         : static_cast<size_t>(off) / ink2p::kDim + static_cast<size_t>(kvh) * ring + key;
+     const uint4 c = __ldg(reinterpret_cast<const uint4*>((v ? vc : kc) + src + col));
+-    const float sc = __ldg((v ? vsc : ksc) + src / ink2p::kDim);
++    const float sc = __ldg((v ? vsc : ksc) + si);
+     uint16_t* o = (v ? vo : ko) + dst;
+     reinterpret_cast<uint4*>(o)[0] = ink2p::deq8_fast(make_uint2(c.x, c.y), sc);
+     reinterpret_cast<uint4*>(o)[1] = ink2p::deq8_fast(make_uint2(c.z, c.w), sc);
+diff --git a/zig/src/core/engine_api.zig b/zig/src/core/engine_api.zig
+index 4e74ef7..1b11ed1 100644
+--- a/zig/src/core/engine_api.zig
++++ b/zig/src/core/engine_api.zig
+@@ -69,6 +69,13 @@ pub const Request = struct {
+     think_budget: u32 = 0,
+     think_close: []const u32 = &.{},
+     think_end: ?u32 = null,
++    /// The token that opens a think block inside the reply (Inkling 2's ``<|content_thinking|>``): the budget and the
++    /// loop guard act only once it is written; null: the reply starts inside the block, as ``<think>`` templates leave it.
++    think_start: ?u32 = null,
++    /// A note written inside the open think block, once, when the reply reaches ``think_warn_at`` tokens: the model
++    /// reads it as its own and wraps up before the budget's close (0 or empty: the close alone).
++    think_warn: []const u32 = &.{},
++    think_warn_at: u32 = 0,
+     /// Reply tokens after ``think_end`` at most, within ``max_tokens`` (0: ``max_tokens`` alone; Info.answer_limit).
+     answer_max: u32 = 0,
+     /// The offered tools as JSON text, for drafters that propose a call's structure; empty: no tools.
+diff --git a/zig/src/core/lane_stream.zig b/zig/src/core/lane_stream.zig
+index 5881875..f69e959 100644
+--- a/zig/src/core/lane_stream.zig
++++ b/zig/src/core/lane_stream.zig
+@@ -59,6 +59,9 @@ pub fn open(h: *LaneHost, job: *Job) bool {
+         .think_budget = r.think_budget,
+         .think_close = r.think_close,
+         .think_end = if (r.think_end) |t| t else -1,
++        .think_start = if (r.think_start) |t| t else -1,
++        .think_warn = r.think_warn,
++        .think_warn_at = r.think_warn_at,
+         .answer_max = r.answer_max,
+         .logprobs = r.logprobs,
+         .prompt_logprobs = r.prompt_logprobs,
+diff --git a/zig/src/core/lanes/stream.zig b/zig/src/core/lanes/stream.zig
+index 00faf77..c5b47a2 100644
+--- a/zig/src/core/lanes/stream.zig
++++ b/zig/src/core/lanes/stream.zig
+@@ -131,6 +131,9 @@ pub const Spec = struct {
+     think_budget: u32 = 0,
+     think_close: []const u32 = &.{},
+     think_end: i64 = -1,
++    think_start: i64 = -1, // the token that opens the think block inside the reply; -1: the reply starts in it
++    think_warn: []const u32 = &.{}, // written once inside the open block at `think_warn_at` tokens, before the budget's close
++    think_warn_at: u32 = 0,
+     think_open: ?bool = null, // null: open when a budget is set (the server's rule)
+     answer_max: u32 = 0, // reply tokens after `think_end` at most, within `max_new` (0: `max_new` alone)
+     loop_guard: bool = false,
+@@ -168,6 +171,11 @@ pub const Stream = struct {
+     think_budget: u32,
+     think_close: []const u32,
+     think_end: i64,
++    think_start: i64 = -1,
++    think_arm: bool = false, // with think_start: the block opens (budget, guard) when that token is written
++    think_warn: []const u32 = &.{},
++    think_warn_at: u32 = 0,
++    warned: bool = false, // the warning is written: the next cut is the budget's close
+     think_open: bool,
+     answer_max: u32,
+     answer_from: ?usize = null, // emitted() index after the first `think_end`: the answer starts there
+@@ -270,7 +278,11 @@ pub const Stream = struct {
+             .think_budget = spec.think_budget,
+             .think_close = spec.think_close,
+             .think_end = spec.think_end,
+-            .think_open = spec.think_open orelse (spec.think_budget > 0 or (spec.loop_guard and spec.think_end >= 0)),
++            .think_start = spec.think_start,
++            .think_warn = spec.think_warn,
++            .think_warn_at = spec.think_warn_at,
++            .think_arm = spec.think_start >= 0 and (spec.think_budget > 0 or (spec.loop_guard and spec.think_end >= 0)),
++            .think_open = if (spec.think_start >= 0) false else spec.think_open orelse (spec.think_budget > 0 or (spec.loop_guard and spec.think_end >= 0)),
+             .answer_max = spec.answer_max,
+             .loop_guard = spec.loop_guard,
+             .loop_stop = spec.loop_stop,
+@@ -395,12 +407,22 @@ pub const Stream = struct {
+         return s.think_open and s.think_budget > 0 and s.think_close.len > 0;
+     }
+ 
++    /// The warning is still to come: it is written before the budget's close, with room left to act on it.
++    fn warnDue(s: *const Stream) bool {
++        return !s.warned and s.think_warn.len > 0 and s.think_warn_at > 0 and s.think_warn_at + s.think_warn.len < s.think_budget;
++    }
++
++    /// The reply length the next forced write falls at: the warning's, then the budget's.
++    fn cutAt(s: *const Stream) u32 {
++        return if (s.warnDue()) s.think_warn_at else s.think_budget;
++    }
++
+     /// The index the thinking budget replaces with `think_close[0]`, or null if the block closed first.
+     pub fn thinkCut(s: *const Stream, tokens: anytype) ?usize {
+         if (!s.budgetActive()) return null;
+         const done = s.emitted().len;
+         for (tokens, 0..) |t, i| {
+-            if (done + i + 1 >= s.think_budget) return i;
++            if (done + i + 1 >= s.cutAt()) return i;
+             if (@as(i64, t) == s.think_end) return null;
+         }
+         return null;
+@@ -408,16 +430,23 @@ pub const Stream = struct {
+ 
+     /// The thinking budget's cut falls within the next `rows` tokens.
+     pub fn budgetWithin(s: *const Stream, rows: usize) bool {
+-        return s.budgetActive() and s.emitted().len + rows >= s.think_budget;
++        return s.budgetActive() and s.emitted().len + rows >= s.cutAt();
+     }
+ 
+     /// Python `think_cut([-1]) == 0`: the next position is the budget's cut.
+     pub fn cutsNext(s: *const Stream) bool {
+-        return s.budgetActive() and s.emitted().len + 1 >= s.think_budget;
++        return s.budgetActive() and s.emitted().len + 1 >= s.cutAt();
+     }
+ 
+     /// Begin the thinking budget's close: its first token now, the rest forced after it.
+     pub fn startClose(s: *Stream, gpa: Allocator) !u32 {
++        if (s.warnDue()) { // the block stays open: the model reads the note and goes on to the budget
++            try s.force.ensureTotalCapacity(gpa, s.think_warn.len - 1);
++            s.warned = true;
++            s.force.clearRetainingCapacity();
++            s.force.appendSliceAssumeCapacity(s.think_warn[1..]);
++            return s.think_warn[0];
++        }
+         try s.force.ensureTotalCapacity(gpa, s.think_close.len - 1);
+         s.think_open = false;
+         s.force.clearRetainingCapacity();
+@@ -428,7 +457,7 @@ pub const Stream = struct {
+     /// Tokens a round may commit before the length limit or the thinking budget's cut.
+     pub fn draftRoom(s: *const Stream) i64 {
+         var room = s.budgetLeft();
+-        if (s.budgetActive()) room = @min(room, @as(i64, s.think_budget) - @as(i64, @intCast(s.emitted().len)));
++        if (s.budgetActive()) room = @min(room, @as(i64, s.cutAt()) - @as(i64, @intCast(s.emitted().len)));
+         return room;
+     }
+ 
+@@ -483,6 +512,7 @@ pub const Stream = struct {
+             s.context.appendAssumeCapacity(t);
+             if (rows.len > 0) s.rows.appendAssumeCapacity(rows[i]);
+             landed += 1;
++            if (s.think_arm and @as(i64, t) == s.think_start) s.think_open = true;
+             if (@as(i64, t) == s.think_end) {
+                 s.think_open = false;
+                 if (s.answer_from == null) s.answer_from = s.emitted().len;
+diff --git a/zig/src/cuda/arena.zig b/zig/src/cuda/arena.zig
+index a3f6273..33716f8 100644
+--- a/zig/src/cuda/arena.zig
++++ b/zig/src/cuda/arena.zig
+@@ -236,6 +236,14 @@ pub const Vmm = struct {
+ 
+     /// `va_bytes` of virtual addresses reserved (cheap: no memory behind them until a chunk maps).
+     pub fn open(d: *const Driver, device: abi.Device, va_bytes: usize) Error!Vmm {
++        var v = try load(d, device);
++        errdefer v.close();
++        try v.reserveRange(va_bytes);
++        return v;
++    }
++
++    /// Read the CUDA granularity before sizing the virtual address layout.
++    pub fn load(d: *const Driver, device: abi.Device) Error!Vmm {
+         var vmm_ok: c_int = 0;
+         if (d.api.cuDeviceGetAttribute(&vmm_ok, .virtual_memory_management_supported, device) != abi.success or vmm_ok == 0) return error.Unsupported; // VIRTUAL_MEMORY_MANAGEMENT_SUPPORTED
+         var lib = std.DynLib.open("libcuda.so.1") catch return error.DriverUnavailable;
+@@ -249,17 +257,59 @@ pub const Vmm = struct {
+         var g: usize = 0;
+         if (api.granularity(&g, &prop, 1) != abi.success or g == 0) return error.Unsupported; // RECOMMENDED
+         g = @max(g, 2 << 20);
+-        const len = std.mem.alignForward(usize, va_bytes, g);
++        return .{ .lib = lib, .device = device, .prop = prop, .granularity = g, .api = api };
++    }
++
++    pub fn reserveRange(v: *Vmm, va_bytes: usize) Error!void {
++        if (v.va_len != 0 or va_bytes == 0) return error.Unsupported;
++        const len = std.mem.alignForward(usize, va_bytes, v.granularity);
+         var va: u64 = 0;
+-        if (api.reserve(&va, len, g, 0, 0) != abi.success) return error.CudaFailed;
+-        return .{ .lib = lib, .device = device, .prop = prop, .granularity = g, .va = va, .va_len = len, .next = va, .api = api };
++        if (v.api.reserve(&va, len, v.granularity, 0, 0) != abi.success) return error.CudaFailed;
++        v.va = va;
++        v.va_len = len;
++        v.next = va;
+     }
+ 
+     pub fn close(v: *Vmm) void {
+-        _ = v.api.addressFree(v.va, v.va_len);
++        if (v.va_len != 0) _ = v.api.addressFree(v.va, v.va_len);
+         v.lib.close();
+     }
+ 
++    /// One charge for a physical allocation retained across several mappings.
++    pub fn allocPhysical(v: *Vmm, d: *const Driver, len: usize) !u64 {
++        try memory.PhysicalCharge.reserve(len);
++        errdefer memory.PhysicalCharge.finish(len, false);
++        var handle: u64 = 0;
++        try d.check(v.api.create(&handle, len, &v.prop, 0), "cuMemCreate");
++        memory.PhysicalCharge.finish(len, true);
++        return handle;
++    }
++
++    pub fn freePhysical(v: *Vmm, handle: u64, len: usize) void {
++        const rc = v.api.release(handle);
++        if (rc == abi.success) {
++            memory.PhysicalCharge.release(len);
++        } else if (!quiet) {
++            std.log.err("cuMemRelease failed ({d})", .{rc});
++        }
++    }
++
++    pub fn mapPhysical(v: *Vmm, d: *const Driver, addr: u64, len: usize, handle: u64) !void {
++        return v.mapPhysicalAccess(d, addr, len, handle, false);
++    }
++
++    /// mapPhysical, read-only when `read_only` (CU_MEM_ACCESS_FLAGS_PROT_READ): a write through it faults.
++    pub fn mapPhysicalAccess(v: *Vmm, d: *const Driver, addr: u64, len: usize, handle: u64, read_only: bool) !void {
++        try d.check(v.api.map(addr, len, 0, handle, 0), "cuMemMap");
++        errdefer _ = v.api.unmap(addr, len);
++        const desc: AccessDesc = .{ .loc_id = v.device, .flags = if (read_only) 1 else 3 };
++        try d.check(v.api.setAccess(addr, len, &desc, 1), "cuMemSetAccess");
++    }
++
++    pub fn unmapPhysical(v: *Vmm, d: *const Driver, addr: u64, len: usize) !void {
++        try d.check(v.api.unmap(addr, len), "cuMemUnmap");
++    }
++
+     pub fn backend(v: *Vmm) Backend {
+         return .{ .ctx = v, .granularity = v.granularity, .chunk = chunk, .release = release, .name = "vmm" };
+     }
+diff --git a/zig/src/cuda/memory.zig b/zig/src/cuda/memory.zig
+index 3685228..0335b2d 100644
+--- a/zig/src/cuda/memory.zig
++++ b/zig/src/cuda/memory.zig
+@@ -44,6 +44,21 @@ fn finishAllocation(counter: ?*std.atomic.Value(u64), n: usize) void {
+     if (counter) |c| recordAllocation(c, n);
+ }
+ 
++/// An allocation made by VMM counts once, regardless of how many virtual addresses map it.
++pub const PhysicalCharge = struct {
++    pub fn reserve(bytes: usize) Error!void {
++        try reserveAllocation(bytes);
++    }
++
++    pub fn finish(bytes: usize, allocated: bool) void {
++        finishAllocation(if (allocated) &device_bytes else null, bytes);
++    }
++
++    pub fn release(bytes: usize) void {
++        freed(&device_bytes, bytes);
++    }
++};
++
+ /// The counts now; `reset_peak` starts a new peak at the current device and pinned bytes. Safe from any thread.
+ pub fn usage(reset_peak: bool) Usage {
+     const NoHook = struct {
+diff --git a/zig/src/families/inkling2/config.zig b/zig/src/families/inkling2/config.zig
+index fbe9178..4f52582 100644
+--- a/zig/src/families/inkling2/config.zig
++++ b/zig/src/families/inkling2/config.zig
+@@ -46,7 +46,7 @@ pub const Heads = struct { q: u32, kv: u32, dim: u32 };
+ 
+ /// loop_config: layers [start, end) run `passes` times; passes after the first restart from the core's entry state
+ /// and take gated messages (rank `rank`) from the pass before.
+-pub const Loop = struct { start: u32, end: u32, passes: u32, rank: u32 };
++pub const Loop = struct { start: u32, end: u32, passes: u32, rank: u32, varloop: bool = false };
+ 
+ pub const Text = struct {
+     hidden: u32,
+@@ -290,17 +290,23 @@ fn parseText(o: std.json.ObjectMap, looped: bool, why: *Why) !Text {
+     return t;
+ }
+ 
+-/// loop_config: a fixed pass count (is_varloop refused) over a core of whole attention-residual blocks.
++/// loop_config: a pass count over a core of whole attention-residual blocks; is_varloop marks a checkpoint trained at
++/// several pass counts (TF_INKLING2_PASSES or --loops picks one at load, mini_weights.zig).
+ fn parseLoop(o: std.json.ObjectMap, t: *const Text, why: *Why) !Loop {
+-    if (o.get("is_varloop")) |v| if (v != .bool or v.bool) {
+-        why.set("loop_config.is_varloop must be false: the engine runs a fixed number of passes", .{});
+-        return error.Unsupported;
+-    };
++    var varloop = false;
++    if (o.get("is_varloop")) |v| {
++        if (v != .bool) {
++            why.set("loop_config.is_varloop must be true or false", .{});
++            return error.Unsupported;
++        }
++        varloop = v.bool;
++    }
+     const l: Loop = .{
+         .start = try int(o, "core_start", why),
+         .end = try int(o, "core_end", why),
+         .passes = try int(o, "num_passes", why),
+         .rank = try int(o, "gate_rank", why),
++        .varloop = varloop,
+     };
+     if (l.start >= l.end or l.end > t.layers or l.start % t.block != 0 or l.end % t.block != 0) {
+         why.set("loop_config core [{d}, {d}) is not whole blocks of {d} inside the {d} layers", .{ l.start, l.end, t.block, t.layers });
+diff --git a/zig/src/families/inkling2/inkling2.zig b/zig/src/families/inkling2/inkling2.zig
+index 4170cdd..4c1771f 100644
+--- a/zig/src/families/inkling2/inkling2.zig
++++ b/zig/src/families/inkling2/inkling2.zig
+@@ -40,6 +40,7 @@ test {
+     _ = mini_bv;
+     _ = mini_backend;
+     _ = mini_snap;
++    _ = @import("mini_pages.zig");
+     _ = mini_image;
+     _ = mini_vision;
+     _ = mini_ref;
+diff --git a/zig/src/families/inkling2/kernels.zig b/zig/src/families/inkling2/kernels.zig
+index e262458..b1fa2f4 100644
+--- a/zig/src/families/inkling2/kernels.zig
++++ b/zig/src/families/inkling2/kernels.zig
+@@ -227,6 +227,7 @@ pub const Rows = struct {
+     streams: u32 = 1, // segments in `segs`: one stream's prompt rows take the prompt kernel
+     off: ?u64 = null, // with one stream, its segment's cache element offset (Seg.off) when the caller knows it
+     prompt: bool = false, // a prompt pass's rows (one stream): TF_INKLING2_PROMPT_ATTN_FA2 takes them at any row count
++    pad: i32 = 0, // with one stream, its segment's Seg.pad (the shared KV layout of the whole caches)
+ };
+ 
+ fn int(x: anytype) c_int {
+@@ -393,6 +394,12 @@ fn fa2On() bool {
+     return S.v.?;
+ }
+ 
++/// Whether one prompt stream's global rows take the FA2 launch in attendRel (no partials): FA2 and the V2 prompt
++/// kernels on, and for fp8 caches their fast path.
++pub fn fa2Prompt(kv: Cache) bool {
++    return fa2On() and promptV2On() and (!kv.fp8() or prompt8FastOn());
++}
++
+ /// Whether rows take FA2: a prompt pass's rows, whatever their count. FA2 sums in another fp32 order than the fold,
+ /// so the choice must not hang on the chunk's row count or on split(): the prompt cache's marks cut chunks (a 1-row
+ /// chunk at a kept state), and a row must keep its bits whichever chunk it lands in. Decode and verify rows keep the
+@@ -565,8 +572,34 @@ const Kv8Scratch = struct {
+     var cap: u32 = 0; // keys a key head
+     var kv_heads: u32 = 0;
+     var failed: bool = false; // an allocation failed: the direct fp8 launch from then on
++    var fixed: ?u64 = null; // shared KV: the one scratch made at load (inside the cache budget); never grown
+ };
+ 
++/// Shared KV (TF_INKLING2_SHARED_KV): keys a key head of the expand scratch made once at load, from
++/// TF_INKLING2_FA2_KV8_EXPAND_GIB (default 0.25 GiB; 0: no scratch, the direct fp8 launch), whole tiles, at most the
++/// ring. The scratch is device memory the page ledger would otherwise lease, so it is sized up front, not grown from
++/// memory the leases count on; a prompt past it takes the direct fp8 launch (the same bits).
++pub fn kv8FixedKeys(ring: u32, kv_heads: u32) u32 {
++    if (!kv8ExpandCfg().on) return 0;
++    var g: f64 = 0.25;
++    if (std.c.getenv("TF_INKLING2_FA2_KV8_EXPAND_GIB")) |e| g = std.fmt.parseFloat(f64, std.mem.span(e)) catch g;
++    if (!(g > 0)) return 0;
++    const per: f64 = @floatFromInt(@as(u64, kv_heads) * head_dim * 2 * 2);
++    const keys: u64 = @intFromFloat(g * 1024.0 * 1024.0 * 1024.0 / per);
++    return @intCast(@min(@as(u64, ring), keys / tile_keys * tile_keys));
++}
++
++pub fn kv8FixedBytes(keys: u32, kv_heads: u32) usize {
++    return @as(usize, keys) * kv_heads * head_dim * 2 * 2;
++}
++
++/// The scratch at `ptr` for `keys` keys a key head (0 keys: none), as the only one from now on.
++pub fn kv8Fix(ptr: u64, keys: u32, kv_heads: u32) void {
++    Kv8Scratch.fixed = ptr;
++    Kv8Scratch.cap = keys;
++    Kv8Scratch.kv_heads = kv_heads;
++}
++
+ /// Expands one stream's global fp8 keys [0, last_pos] into the scratch; the bf16 cache view (and its ring) for the FA2
+ /// launch, or null (the direct fp8 launch) when off, below the thresholds, capturing, or out of memory.
+ fn kv8Expand(k: *const Kernels, s: cuda.Stream, r: Rows, l: Layer, kv: Cache) !?struct { kv: Cache, ring: u32 } {
+@@ -579,7 +612,9 @@ fn kv8Expand(k: *const Kernels, s: cuda.Stream, r: Rows, l: Layer, kv: Cache) !?
+     _ = d.api.cuStreamIsCapturing(s.handle, &cs);
+     if (cs != .none) return null;
+     const need: u32 = @intCast(std.mem.alignForward(usize, keys, tile_keys));
+-    if (Kv8Scratch.buf == null or Kv8Scratch.cap < need or Kv8Scratch.kv_heads != r.kv_heads) {
++    if (Kv8Scratch.fixed != null) {
++        if (Kv8Scratch.cap < need or Kv8Scratch.kv_heads != r.kv_heads) return null;
++    } else if (Kv8Scratch.buf == null or Kv8Scratch.cap < need or Kv8Scratch.kv_heads != r.kv_heads) {
+         // grow to the next power of two keys (at least 32768), capped at the ring: a few allocations a process
+         var cap: u32 = @max(need, 32768);
+         cap = @min(std.math.ceilPowerOfTwo(u32, cap) catch l.ring, l.ring);
+@@ -598,12 +633,13 @@ fn kv8Expand(k: *const Kernels, s: cuda.Stream, r: Rows, l: Layer, kv: Cache) !?
+         Kv8Scratch.cap = cap;
+         Kv8Scratch.kv_heads = r.kv_heads;
+     }
+-    const base = Kv8Scratch.buf.?.ptr;
++    const base = Kv8Scratch.fixed orelse Kv8Scratch.buf.?.ptr;
+     const plane = @as(u64, Kv8Scratch.cap) * r.kv_heads * head_dim * 2;
+     var a: cuda.Args = .{};
+     for ([_]u64{ kv.k, kv.v, kv.ks, kv.vs, base, base + plane }) |v| a.add(v);
+     a.add(@as(i64, @intCast(off)));
+     for ([_]u32{ l.ring, Kv8Scratch.cap, keys, r.kv_heads }) |v| a.add(int(v));
++    a.add(@as(c_int, r.pad));
+     const threads: u64 = @as(u64, keys) * (head_dim / 16) * r.kv_heads;
+     try go(k.kv8_expand, s, .{ .x = @intCast(std.math.divCeil(u64, threads, 256) catch unreachable), .y = 2 }, 256, &a);
+     // the launch adds the segment's offset (Seg.off, in elements) to these: start them that many bf16 rows early
+@@ -671,6 +707,32 @@ fn attnGo(k: *const Kernels, s: cuda.Stream, kv: Cache, grid: cuda.Dim3, a: *cud
+ }
+ 
+ /// An fp8 cache's scales after a launch's arguments (none for bf16 caches: their kernels take none).
++/// One stream's prompt rows through the global prompt kernel and the merge, as `attend`'s one-stream branch does, with
++/// the kernel's partials at `part_k` and the merge's at `part_m`: the kernel indexes partials by the segment's own row
++/// (segs[0].row0 + row), the merge by the call's (0-based), so a call for rows [h0, h0 + rows) of a chunk passes its
++/// partials shifted back h0 rows to the kernel and as they are to the merge: one half-chunk's buffer then serves each
++/// half of a chunk (TF_INKLING2_PROMPT_HALVES), each row's partials and merge order unchanged.
++pub fn attendPromptRows(k: *const Kernels, s: cuda.Stream, r: Rows, l: Layer, stride: u32, q: u64, kv: Cache, tab: u64, part_k: [2]u64, part_m: [2]u64, sink: u64, gate: u64, out: u64) !void {
++    try headsFit(r);
++    if (l.window != 0 or r.streams != 1) return error.Inkling2PromptRows;
++    if (slotsFor(l, r.last_pos + 1) > stride) return error.Inkling2Partials;
++    const scale: f32 = 1.0 / @sqrt(@as(f32, head_dim));
++    var p: cuda.Args = .{};
++    for ([_]u64{ q, kv.k, kv.v, tab, r.segs, part_k[0], part_k[1] }) |v| p.add(v);
++    for ([_]u32{ r.heads, r.kv_heads, l.ring, l.chunk, 0, stride }) |v| p.add(int(v));
++    p.add(scale);
++    addScales(&p, kv);
++    const blocks = std.math.divCeil(u32, r.rows * (r.heads / r.kv_heads), prompt_pairs) catch unreachable;
++    const fast8 = kv.fp8() and prompt8FastOn();
++    const z_grid: u32 = if (prompt8FastOn()) slotsFor(l, r.last_pos + 1) else stride;
++    const pf = if (!kv.fp8()) k.attn_prompt else if (fast8) k.attn_prompt8_fast else k.attn_prompt8;
++    try goShared(pf, s, .{ .x = blocks, .y = r.kv_heads, .z = z_grid }, prompt_threads, prompt_shared, &p);
++    var b: cuda.Args = .{};
++    for ([_]u64{ part_m[0], part_m[1], sink, gate, r.pos, out }) |v| b.add(v);
++    for ([_]u32{ r.heads, l.window, l.chunk, 0, stride, 1 }) |v| b.add(int(v));
++    try go(k.merge, s, .{ .x = r.rows * r.heads }, head_dim, &b);
++}
++
+ fn addScales(a: *cuda.Args, kv: Cache) void {
+     if (!kv.fp8()) return;
+     a.add(kv.ks);
+diff --git a/zig/src/families/inkling2/mini_backend.zig b/zig/src/families/inkling2/mini_backend.zig
+index ac5adbe..d083ab1 100644
+--- a/zig/src/families/inkling2/mini_backend.zig
++++ b/zig/src/families/inkling2/mini_backend.zig
+@@ -591,6 +591,15 @@ pub const Mini = struct {
+         }
+         s.cached = 0;
+         l.fill = x.resumeAt(s, l, p.len);
++        // shared KV: a prompt from its start holds no pages yet (a restored one holds its snapshot's)
++        if (l.fill.? == 0) if (x.m.pages) |pg| try pg.releaseSlot(x.s, l.slot, pg.keep);
++        // shared KV: map the request's whole lease (prompt, reply, a verify window) now, with one stream sync, instead of
++        // a sync and a few maps in every prompt chunk and decode window that reaches a new page (TF_INKLING2_PAGE_AHEAD=0:
++        // as it writes). The ledger leased these rows already, so this takes no memory the request did not hold.
++        if (x.m.pages) |pg| if (pageAheadOn()) {
++            const end = @min(p.len + @as(usize, s.max_new) + verify_rows, pg.g.ring);
++            try pg.ensure(x.s, l.slot, l.fill.?, end);
++        };
+         if (x.vision) |v| {
+             if (s.images.len > 0) {
+                 try v.begin(&x.k.ops, x.s, l.slot, s.images, l.fill.?);
+@@ -680,10 +689,29 @@ pub const Mini = struct {
+         s.fill_at.store(@intCast(end), .monotonic);
+         l.fill = if (done) null else end;
+         if (done) l.len = p.len;
+-        if (s.reuse.hook) |hk| if (std.mem.indexOfScalar(u32, s.reuse.marks, @intCast(end)) != null) hk.at(hk.ptr, s, @intCast(end));
++        if (s.reuse.hook) |hk| if (std.mem.indexOfScalar(u32, s.reuse.marks, @intCast(end)) != null and !x.supersededMark(s.reuse.marks, end)) hk.at(hk.ptr, s, @intCast(end));
+         return done;
+     }
+ 
++    fn pageAheadOn() bool {
++        const v = std.c.getenv("TF_INKLING2_PAGE_AHEAD") orelse return true;
++        return v[0] != '0';
++    }
++
++    /// Host KV (whole copies, nothing shared between states): a mark with a later mark of the same pass within
++    /// TF_INKLING2_HOST_MARK_GAP positions (default 32,768) keeps no state of its own; the later one holds its rows too.
++    /// Without this a long prompt keeps two near-equal states (its last message's start and its end) at twice the RAM.
++    fn supersededMark(x: *const Mini, marks: []const u32, at: usize) bool {
++        if (x.m.host == null) return false;
++        if (at < 4096) return false; // a short mark (the chat template's opening) costs little and resumes every prompt
++        const S = struct {
++            var gap: ?usize = null;
++        };
++        if (S.gap == null) S.gap = if (std.c.getenv("TF_INKLING2_HOST_MARK_GAP")) |v| std.fmt.parseInt(usize, std.mem.span(v), 10) catch 32768 else 32768;
++        for (marks) |mk| if (mk > at and mk - at <= S.gap.?) return true;
++        return false;
++    }
++
+     fn prefill(ptr: *anyopaque, s: *Stream) anyerror!void {
+         const x = self(ptr);
+         const l = try x.opening(s);
+@@ -947,6 +975,8 @@ pub const Mini = struct {
+         if (x.lanes.fetchRemove(s)) |entry| {
+             var l = entry.value;
+             if (x.vision) |v| v.clear(l.slot);
++            // shared KV: the stream's pages go back to the pool (its snapshots keep theirs)
++            if (x.m.pages) |pg| pg.releaseSlot(x.s, l.slot, pg.keep) catch |e| std.log.err("Inkling 2 Mini: releasing slot {d}'s KV pages: {s}", .{ l.slot, @errorName(e) });
+             x.free[l.slot] = true;
+             l.rows.deinit(x.gpa);
+         }
+diff --git a/zig/src/families/inkling2/mini_dflash.zig b/zig/src/families/inkling2/mini_dflash.zig
+index c27eded..8780fa6 100644
+--- a/zig/src/families/inkling2/mini_dflash.zig
++++ b/zig/src/families/inkling2/mini_dflash.zig
+@@ -395,11 +395,21 @@ pub const Drafter = struct {
+         };
+         try x.loadWeights(&ck);
+         if (layers8On()) for (&x.layers) |*l| {
+-            inline for (.{ "qkv", "o", "gu", "down", "a_proj", "m_proj" }) |f| @field(l, f) = try x.fp8Of(@field(l, f));
++            inline for (.{ "qkv", "o", "gu", "down", "a_proj", "m_proj" }) |f| {
++                const old = @field(l, f);
++                @field(l, f) = try x.fp8Of(old);
++                try x.dropBf16(old);
++            }
+         };
+         if (ingest8On()) {
++            const old_fc = x.fc;
+             x.fc = try x.fp8Of(x.fc);
+-            for (&x.layers) |*l| l.kv = try x.fp8Of(l.kv);
++            try x.dropBf16(old_fc);
++            for (&x.layers) |*l| {
++                const old = l.kv;
++                l.kv = try x.fp8Of(l.kv);
++                try x.dropBf16(old);
++            }
+         }
+         if (hotvocabOn()) {
+             x.hot_host = try hotIds(gpa, x.vocab);
+@@ -428,6 +438,19 @@ pub const Drafter = struct {
+         return x;
+     }
+ 
++    /// A bf16 weight its FP8 copy replaced: freed once the copy's kernel is done (TF_INKLING2_FREE_BF16=0 keeps it).
++    /// Each pack is its own upload, so the buffer starting at its codes holds that weight alone.
++    fn dropBf16(x: *Drafter, old: Lane) !void {
++        if (!wts.freeBf16On()) return;
++        try x.s.synchronize();
++        for (x.buffers.items, 0..) |*b, i| if (b.ptr == old.codes) {
++            x.weight_bytes -|= b.len;
++            b.free();
++            _ = x.buffers.swapRemove(i);
++            return;
++        };
++    }
++
+     /// A bf16 lane weight as a per-tensor FP8 lane weight (e4m3 at amax / 448), repacked on the GPU.
+     fn fp8Of(x: *Drafter, u: Lane) !Lane {
+         const total: usize = @as(usize, u.npad) * u.k;
+diff --git a/zig/src/families/inkling2/mini_host.zig b/zig/src/families/inkling2/mini_host.zig
+new file mode 100644
+index 0000000..9d5cefe
+--- /dev/null
++++ b/zig/src/families/inkling2/mini_host.zig
+@@ -0,0 +1,109 @@
++//! Inkling 2 Mini's prompt states in pinned host memory (TF_INKLING2_KV_HOST_GIB, with TF_INKLING2_SHARED_KV=1): one
++//! arena pinned at load, handed out in 2 MiB blocks, so a state's save and restore never pin memory on the serving
++//! path. A kept state is the slot's whole rows through its position (whole caches and scales, sliding tails, conv
++//! states) copied block by block; its device pages go back to the pool, and a restore maps fresh ones and copies in.
++const std = @import("std");
++const cuda = @import("cuda");
++
++pub const block = 2 << 20;
++const chunk_blocks = 256; // pinned in 512 MiB allocations: one failure keeps what is pinned so far
++
++pub const Arena = struct {
++    gpa: std.mem.Allocator,
++    d: *const cuda.Driver,
++    chunks: std.ArrayList(cuda.HostBuffer) = .empty,
++    free: std.ArrayList(u32) = .empty,
++    lock: std.atomic.Value(bool) = .init(false),
++
++    /// Pins up to `want_bytes` (whole 512 MiB chunks, fewer if the driver refuses more).
++    pub fn init(gpa: std.mem.Allocator, d: *const cuda.Driver, want_bytes: u64) !*Arena {
++        const a = try gpa.create(Arena);
++        errdefer gpa.destroy(a);
++        a.* = .{ .gpa = gpa, .d = d };
++        errdefer a.deinit();
++        const want = std.math.divCeil(u64, want_bytes, chunk_blocks * block) catch unreachable;
++        for (0..want) |c| {
++            const h = cuda.HostBuffer.alloc(d, chunk_blocks * block) catch |e| {
++                std.log.warn("Inkling 2 Mini host KV: pinned {d} of {d} chunks of 512 MiB ({s})", .{ c, want, @errorName(e) });
++                break;
++            };
++            try a.chunks.append(gpa, h);
++        }
++        try a.free.ensureTotalCapacity(gpa, a.chunks.items.len * chunk_blocks);
++        var i: u32 = @intCast(a.chunks.items.len * chunk_blocks);
++        while (i > 0) {
++            i -= 1;
++            a.free.appendAssumeCapacity(i);
++        }
++        return a;
++    }
++
++    pub fn deinit(a: *Arena) void {
++        for (a.chunks.items) |*h| h.free();
++        a.chunks.deinit(a.gpa);
++        a.free.deinit(a.gpa);
++        a.gpa.destroy(a);
++    }
++
++    pub fn bytes(a: *const Arena) u64 {
++        return @as(u64, a.chunks.items.len) * chunk_blocks * block;
++    }
++
++    fn lockIt(a: *Arena) void {
++        while (a.lock.cmpxchgWeak(false, true, .acquire, .monotonic) != null) std.atomic.spinLoopHint();
++    }
++
++    /// `n` blocks, or error.Inkling2HostFull (the prompt cache's budget is the arena, so this is rare).
++    pub fn take(a: *Arena, n: usize) ![]u32 {
++        const out = try a.gpa.alloc(u32, n);
++        errdefer a.gpa.free(out);
++        a.lockIt();
++        defer a.lock.store(false, .release);
++        if (a.free.items.len < n) return error.Inkling2HostFull;
++        @memcpy(out, a.free.items[a.free.items.len - n ..]);
++        a.free.items.len -= n;
++        return out;
++    }
++
++    pub fn give(a: *Arena, blocks: []u32) void {
++        a.lockIt();
++        a.free.appendSliceAssumeCapacity(blocks);
++        a.lock.store(false, .release);
++        a.gpa.free(blocks);
++    }
++
++    pub fn addr(a: *const Arena, b: u32) [*]u8 {
++        return a.chunks.items[b / chunk_blocks].bytes.ptr + @as(usize, b % chunk_blocks) * block;
++    }
++};
++
++/// Copies between device spans and a state's blocks, the state's bytes laid end to end (`each`'s order).
++pub const Copy = struct {
++    d: *const cuda.Driver,
++    s: cuda.Stream,
++    arena: *const Arena,
++    blocks: []const u32,
++    out: bool, // device -> host (save), else host -> device (restore)
++
++    pub fn copy(c: Copy, dev: u64, off: usize, len: usize) anyerror!void {
++        var done: usize = 0;
++        while (done < len) {
++            const o = off + done;
++            const bo = o % block;
++            const n = @min(len - done, block - bo);
++            const host = c.arena.addr(c.blocks[o / block]) + bo;
++            if (c.out)
++                try c.d.check(c.d.api.cuMemcpyDtoHAsync_v2(host, dev + done, n, c.s.handle), "copy an Inkling state to host")
++            else
++                try c.d.check(c.d.api.cuMemcpyHtoDAsync_v2(dev + done, host, n, c.s.handle), "copy an Inkling state from host");
++            done += n;
++        }
++    }
++};
++
++/// TF_INKLING2_KV_HOST_GIB: the arena's size (default 38 GiB: eight ~240K-token conversations and one more being kept; 0: states stay on the card).
++pub fn wantedBytes() u64 {
++    const v = std.c.getenv("TF_INKLING2_KV_HOST_GIB") orelse return 38 << 30;
++    const g = std.fmt.parseFloat(f64, std.mem.span(v)) catch return 38 << 30;
++    return if (g <= 0) 0 else @intFromFloat(g * (1 << 30));
++}
+diff --git a/zig/src/families/inkling2/mini_host_test.zig b/zig/src/families/inkling2/mini_host_test.zig
+index d86c3aa..e8b034b 100644
+--- a/zig/src/families/inkling2/mini_host_test.zig
++++ b/zig/src/families/inkling2/mini_host_test.zig
+@@ -124,7 +124,6 @@ test "a missing controller and a wrong cross-pass shape are reported by name" {
+ }
+ 
+ test "the loop parse refuses is_varloop, a core off the blocks, one pass, a wide rank and a loop on Small by name" {
+-    try refused("\"is_varloop\": false", "\"is_varloop\": true", error.Unsupported, "is_varloop must be false");
+     try refused("\"core_end\": 18", "\"core_end\": 17", error.Layout, "not whole blocks of 6");
+     try refused("\"core_end\": 18", "\"core_end\": 30", error.Layout, "not whole blocks of 6");
+     try refused("\"num_passes\": 3", "\"num_passes\": 1", error.Layout, "at least 2");
+diff --git a/zig/src/families/inkling2/mini_model.zig b/zig/src/families/inkling2/mini_model.zig
+index 745d233..c1c326d 100644
+--- a/zig/src/families/inkling2/mini_model.zig
++++ b/zig/src/families/inkling2/mini_model.zig
+@@ -10,6 +10,8 @@ const bf16x = @import("mini_bf16x.zig");
+ const loop = @import("loop.zig");
+ const visit = @import("mini_visit.zig");
+ const mini_vision = @import("mini_vision.zig");
++const mini_pages = @import("mini_pages.zig");
++const mini_host = @import("mini_host.zig");
+ 
+ const DeviceBuffer = cuda.DeviceBuffer;
+ 
+@@ -138,6 +140,7 @@ pub const Scratch = struct {
+     pos: u64, // int32 [R]
+     seg_of: u64, // int32 [R]: the row's stream in the call
+     segs: [2]u64, // attention Seg [streams]: sliding, then full caches (offsets differ by cache length)
++    half_segs: u64 = 0, // TF_INKLING2_PROMPT_HALVES: the full caches' Seg of each half of a prompt chunk
+     conv_segs: u64, // int4 [streams]: row0, rows, slot
+     tiles: u64, // attention Tile [max tiles]
+     h: [2]u64, // bf16 [R, H]: the running state in, the next visit's out
+@@ -199,6 +202,35 @@ pub const Model = struct {
+     kv8: bool = false, // --kv-cache fp8: codes, and an fp32 scale a (slot, key head, position) in `kvs`
+     kvs: [2][config.max_visits]u64 = @splat(@splat(0)), // kv8: a visit's K and V scales [slots][kv][len]
+     conv: [config.max_visits][4]u64 = undefined, // a visit's conv states: fp32 [slots][3][C] by Site
++    /// TF_INKLING2_SHARED_KV=1: the whole caches on VMM pages a stream maps as it writes (mini_pages.zig).
++    shared_kv: bool = false,
++    pages: ?*mini_pages.Pages = null,
++    /// Shared fp8 KV: the full segments' s.pad (attention.cu headRows/scaleBase): a scale row's floats (kv heads, a
++    /// scale plane a visit-side [slots][ring][kv]; 0: dense [slots][kv][ring] scales) and 256 when the codes' rows are
++    /// head-interleaved ([slots][ring][kv][128]). TF_INKLING2_KV_ROWS=0 keeps per-head planes; TF_INKLING2_KV_SCALES=dense
++    /// keeps the scales in one dense buffer (both for A/B checks).
++    srow: u32 = 0,
++    head_rows: bool = false,
++    dense_scales: bool = false,
++    /// TF_INKLING2_KV_HOST_GIB: kept prompt states live whole in this pinned arena (mini_host.zig), not on the card.
++    host: ?*mini_host.Arena = null,
++    /// Host states' staging buffer on the card: the small pieces (sliding tails, conv states) of one state.
++    host_stage: u64 = 0,
++    host_stage_bytes: usize = 0,
++    /// TF_INKLING2_PROMPT_RING=1: each slot's sliding caches hold decode-sized rings (`sliding`: the window and a
++    /// verify window's rows); a prompt chunk runs on one prompt-sized set (`slide_p`, one slot) the prompting stream
++    /// uses, its window's rows copied in before a chunk (unless the set still holds them) and out after it.
++    ring_share: bool = false,
++    slide_p: attn.Layer = undefined,
++    kv_p: [2][config.max_visits]u64 = @splat(@splat(0)),
++    kvs_p: [2][config.max_visits]u64 = @splat(@splat(0)),
++    prompt_owner: ?usize = null, // the slot whose rows the prompt set holds, through prompt_at
++    /// The copy kernel's tables on the device: every sliding visit-side's decode bases, prompt bases (u64) and row
++    /// widths (i32), codes then (fp8) scales; `slide_entries` of each.
++    slide_tab: u64 = 0,
++    slide_entries: usize = 0,
++    prompt_at: usize = 0,
++    device: cuda.abi.Device = 0,
+     s: Scratch = undefined,
+     buffers: std.ArrayList(DeviceBuffer) = .empty,
+     planned: ?usize = null, // a plan: the bytes counted, nothing allocated
+@@ -264,38 +296,124 @@ pub const Model = struct {
+         return p;
+     }
+ 
+-    fn blank(gpa: std.mem.Allocator, d: *const cuda.Driver, w: *const wts.Weights, context: usize, slots: usize, kv8: bool) Model {
++    fn blank(gpa: std.mem.Allocator, d: *const cuda.Driver, w: *const wts.Weights, context: usize, slots: usize, kv8: bool, shared_kv: bool) Model {
+         return .{
+             .kv8 = kv8,
++            .shared_kv = shared_kv,
+             .gpa = gpa,
+             .d = d,
+             .w = w,
+             .c = &w.config.text,
+             .context = context,
+             .slots = slots,
+-            .sliding = attn.Layer.sliding(w.config.text.window, prompt_rows),
+-            .full = attn.Layer.global(@intCast(context)),
++            .sliding = attn.Layer.sliding(w.config.text.window, if (promptRingOn()) window_rows else prompt_rows),
++            .slide_p = attn.Layer.sliding(w.config.text.window, prompt_rows),
++            .ring_share = promptRingOn(),
++            .full = attn.Layer.global(@intCast(if (shared_kv) sharedRing(context, kv8) else context)),
+             .graphed = graphsOn(),
+         };
+     }
+ 
++    /// The full segments' s.pad (see `srow`).
++    pub fn fullPad(m: *const Model) i32 {
++        return @as(i32, @intCast(m.srow)) | @as(i32, if (m.head_rows) 256 else 0);
++    }
++
++    /// Device memory made after init and counted with the model's (the shared KV expand scratch).
++    pub fn allocLate(m: *Model, bytes: usize) !u64 {
++        return m.alloc(@max(bytes, 256));
++    }
++
++    /// The host states' staging buffer, sized for a state's small pieces at the longest prompt.
++    pub fn hostStage(m: *Model, bytes: usize) !void {
++        m.host_stage = try m.alloc(@max(bytes, 256));
++        m.host_stage_bytes = bytes;
++    }
++
++    fn envIs(name: [*:0]const u8, value: []const u8) bool {
++        const v = std.c.getenv(name) orelse return false;
++        return std.mem.eql(u8, std.mem.span(v), value);
++    }
++
++    /// Shared KV keeps the served context (the kernels' partial-slot stride, the forward bound) and rounds only the
++    /// slot's ring, so every plane is whole pages: per-head bf16 or fp8 rows, interleaved rows, fp8 scale planes.
++    fn sharedRing(context: usize, kv8: bool) usize {
++        if (!kv8) return mini_pages.alignContext(context);
++        const rows = !envIs("TF_INKLING2_KV_ROWS", "0");
++        const xr: usize = if (envIs("TF_INKLING2_KV_SCALES", "dense")) 1024 else 32;
++        return @max(mini_pages.alignRows(context, if (rows) 1024 else 128), mini_pages.alignRows(context, xr));
++    }
++
++    /// TF_INKLING2_PROMPT_HALVES=0: a prompt chunk's global attention in one call, its partials buffer sized for the
++    /// whole chunk (on: two calls of half the rows each and half the buffer, ~0.4 GiB at a 262,144-token window).
++    pub fn promptHalvesOn() bool {
++        const v = std.c.getenv("TF_INKLING2_PROMPT_HALVES") orelse return true;
++        return v[0] != '0';
++    }
++
++    fn promptRingOn() bool {
++        const v = std.c.getenv("TF_INKLING2_PROMPT_RING") orelse return false;
++        return v[0] == '1';
++    }
++
++    /// The sliding layer and caches a forward's rows use: the prompt set under TF_INKLING2_PROMPT_RING, else the slots'.
++    pub fn slideLayer(m: *const Model, prompt: bool) attn.Layer {
++        return if (prompt and m.ring_share) m.slide_p else m.sliding;
++    }
++
++    pub fn slideCache(m: *const Model, prompt: bool, v: usize) [4]u64 {
++        if (prompt and m.ring_share) return .{ m.kv_p[0][v], m.kv_p[1][v], m.kvs_p[0][v], m.kvs_p[1][v] };
++        return .{ m.kv[0][v], m.kv[1][v], m.kvs[0][v], m.kvs[1][v] };
++    }
++
++    /// Rows [from, to) of `slot`'s sliding caches between its decode rings and the prompt set (`in`: into the set):
++    /// one kernel over every visit-side (2D copies were hundreds of calls a chunk, a measured prefill cost).
++    fn slideCopy(m: *Model, k: *const Kernels, s: cuda.Stream, slot: usize, from: usize, to: usize, in: bool) !void {
++        if (from >= to) return;
++        const n = m.slide_entries;
++        try ops.slideCopy(&k.ops, s, m.slide_tab, m.slide_tab + n * 8, m.slide_tab + n * 16, n, m.c.local.kv, m.sliding.ring, m.slide_p.ring, slot, from, to - from, in);
++    }
++
++    /// Before a prompt chunk of `slot` at p0: the prompt set holds the slot's last window rows below p0.
++    fn promptIn(m: *Model, k: *const Kernels, s: cuda.Stream, slot: usize, p0: usize) !void {
++        const held = if (m.prompt_owner) |o| o == slot and m.prompt_at == p0 else false;
++        if (p0 > 0 and !held) try m.slideCopy(k, s, slot, p0 - @min(p0, m.c.window - 1), p0, true);
++        m.prompt_owner = slot;
++        m.prompt_at = p0;
++    }
++
++    /// After a prompt chunk ending at `end`: the slot's decode rings take its last window rows.
++    fn promptOut(m: *Model, k: *const Kernels, s: cuda.Stream, slot: usize, end: usize) !void {
++        try m.slideCopy(k, s, slot, end - @min(end, m.c.window - 1), end, false);
++        m.prompt_at = end;
++    }
++
++    /// A restore or a release rewrote `slot`'s rows: the prompt set no longer holds them.
++    pub fn promptForget(m: *Model, slot: usize) void {
++        if (m.prompt_owner) |o| if (o == slot) {
++            m.prompt_owner = null;
++        };
++    }
++
+     fn graphsOn() bool {
+         const v = std.c.getenv("TF_INKLING2_GRAPHS") orelse return true;
+         return v[0] != '0';
+     }
+ 
+     /// The caches and scratch of `slots` streams at `context` positions.
+-    pub fn init(gpa: std.mem.Allocator, d: *const cuda.Driver, s: cuda.Stream, w: *const wts.Weights, k: *const Kernels, context: usize, slots: usize, kv8: bool) !Model {
+-        var m = blank(gpa, d, w, context, slots, kv8);
++    /// `shared_kv`: the whole caches on pages (`device` reserves their addresses), not allocated per slot.
++    pub fn init(gpa: std.mem.Allocator, d: *const cuda.Driver, s: cuda.Stream, w: *const wts.Weights, k: *const Kernels, context: usize, slots: usize, kv8: bool, shared_kv: bool, device: cuda.abi.Device) !Model {
++        var m = blank(gpa, d, w, context, slots, kv8, shared_kv);
++        m.device = device;
+         errdefer m.deinit();
+         try m.build(s, k);
+         try s.synchronize();
+         return m;
+     }
+ 
+-    /// The device bytes init would allocate.
+-    pub fn openBytes(gpa: std.mem.Allocator, d: *const cuda.Driver, s: cuda.Stream, w: *const wts.Weights, k: *const Kernels, context: usize, slots: usize, kv8: bool) !usize {
+-        var m = blank(gpa, d, w, context, slots, kv8);
++    /// The device bytes init would allocate (with `shared_kv`, none for the whole caches: they are leased pages).
++    pub fn openBytes(gpa: std.mem.Allocator, d: *const cuda.Driver, s: cuda.Stream, w: *const wts.Weights, k: *const Kernels, context: usize, slots: usize, kv8: bool, shared_kv: bool) !usize {
++        var m = blank(gpa, d, w, context, slots, kv8, shared_kv);
+         m.planned = 0;
+         try m.build(s, k);
+         return m.planned.?;
+@@ -306,9 +424,11 @@ pub const Model = struct {
+         const t = m.c;
+         const kvw: usize = @as(usize, t.local.kv) * t.local.dim;
+         const v = &m.w.plan.visits;
+-        const caches = v.count(.sliding) * m.sliding.ring + v.count(.full) * m.full.ring;
++        const caches = v.count(.sliding) * m.sliding.ring + if (m.shared_kv) 0 else v.count(.full) * m.full.ring;
++        // dense scales beside shared fp8 pages: a full visit's [slots][kv][ring] fp32, K and V
++        const dense: usize = if (m.shared_kv and m.kv8 and envIs("TF_INKLING2_KV_SCALES", "dense")) v.count(.full) * m.full.ring * 4 * @as(usize, t.local.kv) * 2 else 0;
+         const per: usize = if (m.kv8) kvw + 4 * @as(usize, t.local.kv) else kvw * 2; // a position's K (or V) bytes
+-        return caches * per * 2 + 2 * v.count(.conv) * 3 * (2 * kvw + 2 * @as(usize, t.hidden)) * 4;
++        return caches * per * 2 + dense + 2 * v.count(.conv) * 3 * (2 * kvw + 2 * @as(usize, t.hidden)) * 4;
+     }
+ 
+     pub fn deinit(m: *Model) void {
+@@ -323,15 +443,60 @@ pub const Model = struct {
+         };
+         for (m.buffers.items) |*b| b.free();
+         m.buffers.deinit(m.gpa);
++        if (m.pages) |p| p.deinit();
++        m.pages = null;
++        if (m.host) |h| h.deinit();
++        m.host = null;
++    }
++
++    /// Shared KV: bytes of one stream's whole pages below `rows` (what a snapshot at `rows` shares instead of copying).
++    pub fn pageBytes(m: *const Model, rows: usize) usize {
++        const p = m.pages orelse return 0;
++        return p.snapBytes(rows);
++    }
++
++    /// Shared KV: the first position of the page holding `rows` (a snapshot copies the rows from there to `rows`).
++    pub fn pageStart(m: *const Model, rows: usize) usize {
++        const p = m.pages orelse return rows;
++        return p.snapStart(rows)[0]; // share_partial: nothing to copy
++    }
++
++    /// Shared fp8 KV with paged scales: the first position of the scale page holding `rows`.
++    pub fn scaleStart(m: *const Model, rows: usize) usize {
++        const p = m.pages orelse return rows;
++        return p.snapStart(rows)[1];
+     }
+ 
+     fn build(m: *Model, s: cuda.Stream, k: *const Kernels) !void {
+         const t = m.c;
+         const kvw: usize = @as(usize, t.local.kv) * t.local.dim;
+         var widths: usize = 0; // fp32 columns of every site of every visit
++        if (m.shared_kv) {
++            const nfull = m.w.plan.visits.count(.full);
++            const kvh: usize = t.local.kv;
++            m.head_rows = m.kv8 and !envIs("TF_INKLING2_KV_ROWS", "0");
++            m.dense_scales = m.kv8 and envIs("TF_INKLING2_KV_SCALES", "dense");
++            const row: usize = @as(usize, t.local.dim) * @as(usize, if (m.kv8) 1 else 2) * (if (m.head_rows) kvh else 1);
++            // fp8 paged scales: a plane a visit-side, kv fp32 a position
++            const extra: usize = if (m.kv8 and !m.dense_scales) nfull * 2 else 0;
++            if (m.planned == null) m.pages = try mini_pages.Pages.open(m.gpa, m.d, m.device, nfull, m.slots, if (m.head_rows) 1 else kvh, m.full.ring, row, extra, kvh * 4);
++            if (m.kv8 and !m.dense_scales) m.srow = @intCast(kvh);
++        }
++        var fulls: usize = 0;
+         for (m.w.plan.visits.slice(), 0..) |step, i| {
+-            const len: usize = if (step.of(.full) != null) m.full.ring else m.sliding.ring;
++            const full = step.of(.full) != null;
++            const len: usize = if (full) m.full.ring else m.sliding.ring;
++            defer fulls += @intFromBool(full);
+             for (0..2) |side| {
++                if (full and m.shared_kv) {
++                    m.kv[side][i] = if (m.pages) |p| p.base(fulls, side) else 0;
++                    if (m.kv8 and m.dense_scales) {
++                        m.kvs[side][i] = try m.alloc(m.slots * len * @as(usize, t.local.kv) * 4);
++                    } else if (m.kv8) {
++                        m.kvs[side][i] = if (m.pages) |p| p.extraBase(fulls * 2 + side) else 0;
++                    }
++                    continue;
++                }
+                 m.kv[side][i] = try m.alloc(m.slots * len * kvw * @as(usize, if (m.kv8) 1 else 2));
+                 if (m.kv8) m.kvs[side][i] = try m.alloc(m.slots * len * @as(usize, t.local.kv) * 4);
+             }
+@@ -341,6 +506,46 @@ pub const Model = struct {
+                 widths += width;
+             }
+         }
++        if (m.ring_share) for (m.w.plan.visits.slice(), 0..) |step, i| {
++            if (step.of(.full) != null) continue;
++            for (0..2) |side| {
++                m.kv_p[side][i] = try m.alloc(m.slide_p.ring * kvw * @as(usize, if (m.kv8) 1 else 2));
++                if (m.kv8) m.kvs_p[side][i] = try m.alloc(m.slide_p.ring * @as(usize, t.local.kv) * 4);
++            }
++        };
++        if (m.ring_share) {
++            const n = m.w.plan.visits.count(.sliding) * 2 * @as(usize, if (m.kv8) 2 else 1);
++            m.slide_entries = n;
++            m.slide_tab = try m.alloc(n * (8 + 8 + 4));
++            if (m.planned == null) {
++                const dec = try m.gpa.alloc(u64, n);
++                defer m.gpa.free(dec);
++                const pro = try m.gpa.alloc(u64, n);
++                defer m.gpa.free(pro);
++                const width = try m.gpa.alloc(i32, n);
++                defer m.gpa.free(width);
++                var e: usize = 0;
++                const rb: usize = @as(usize, t.local.dim) * @as(usize, if (m.kv8) 1 else 2);
++                for (m.w.plan.visits.slice(), 0..) |step, i| {
++                    if (step.of(.full) != null) continue;
++                    for (0..2) |side| {
++                        dec[e] = m.kv[side][i];
++                        pro[e] = m.kv_p[side][i];
++                        width[e] = @intCast(rb);
++                        e += 1;
++                        if (m.kv8) {
++                            dec[e] = m.kvs[side][i];
++                            pro[e] = m.kvs_p[side][i];
++                            width[e] = 4;
++                            e += 1;
++                        }
++                    }
++                }
++                try m.upload(s, m.slide_tab, std.mem.sliceAsBytes(dec));
++                try m.upload(s, m.slide_tab + n * 8, std.mem.sliceAsBytes(pro));
++                try m.upload(s, m.slide_tab + n * 16, std.mem.sliceAsBytes(width));
++            }
++        }
+         // rollback: each site's inputs a verify row, and each slot's states before a wide verify
+         m.hist_base = try m.alloc(widths * round_rows * 4);
+         m.backup_slot = widths * 3 * 4;
+@@ -632,7 +837,10 @@ pub const Model = struct {
+         const blocks = (t.layers + t.block - 1) / t.block;
+         // partials: every prompt row's sliding or full chunks, or a split decode call's sub-chunks
+         const stride_full = attn.slotsFor(m.full, m.context);
+-        const entries = @max(r * heads * @max(attn.slotsFor(m.sliding, m.context), stride_full), attn.split_rows * heads * stride_full * attn.subs);
++        // prompt rows' partials: half a chunk's rows when the global prompt attention runs in two halves (the sliding
++        // layers' few partials a row are not split, so their full chunk still counts)
++        const prompt_full_rows = if (promptHalvesOn()) (r + 1) / 2 else r;
++        const entries = @max(@max(r * heads * attn.slotsFor(m.sliding, m.context), prompt_full_rows * heads * stride_full), attn.split_rows * heads * stride_full * attn.subs);
+         var part: usize = 0;
+         for (m.w.layers) |l| for ([_]cuda.qmmf.Weight{ l.attn.qx, l.attn.all }) |w| {
+             part = @max(part, k.lane.partBytes(1, w));
+@@ -647,6 +855,7 @@ pub const Model = struct {
+             .pos = try m.alloc(r * 4),
+             .seg_of = try m.alloc(r * 4),
+             .segs = .{ try m.alloc(round_rows * @sizeOf(attn.Seg)), try m.alloc(round_rows * @sizeOf(attn.Seg)) },
++            .half_segs = try m.alloc(visit.max_prompt_parts * @sizeOf(attn.Seg)),
+             .conv_segs = try m.alloc(round_rows * 16),
+             .tiles = try m.alloc((attn.tileCount(r, 3) + round_rows) * @sizeOf(attn.Tile)),
+             .h = .{ try m.alloc(r * h * 2), try m.alloc(r * h * 2) },
+@@ -734,7 +943,14 @@ pub const Model = struct {
+         if (rows == 0 or rows > @as(usize, if (prompt) prompt_rows else round_rows) or (prompt and chains.len != 1)) return error.TooManyRows;
+         if (chains.len > round_rows or heads > round_rows or head0 + heads > rows) return error.TooManyRows;
+         for (chains) |ch| if (ch.p0 == 0) try m.clear(s, ch.slot);
++        // shared KV: the pages each chain's rows write are the slot's own before any launch (or graph replay)
++        if (m.pages) |p| for (chains) |ch| try p.ensure(s, ch.slot, ch.p0, ch.p0 + ch.tokens.len);
+         m.gen += 1;
++        if (prompt and m.ring_share) try m.promptIn(k, s, chains[0].slot, chains[0].p0);
++        defer if (prompt and m.ring_share) m.promptOut(k, s, chains[0].slot, chains[0].p0 + chains[0].tokens.len) catch |e| {
++            std.log.err("Inkling 2 Mini: copying the prompt rings out: {s}", .{@errorName(e)});
++            m.prompt_owner = null;
++        };
+         var r = try visit.Rows.stage(m, s, chains, rows, prompt);
+         if (m.lazyFor(heads)) try m.upload(s, m.lazy.?.info, std.mem.sliceAsBytes(m.lazy_rows[0..heads]));
+         // Decode forwards with every row's logits: launches depend only on (rows, streams, n_tiles, hist_on, lazy, taps_on).
+diff --git a/zig/src/families/inkling2/mini_native.zig b/zig/src/families/inkling2/mini_native.zig
+index 70d6ce3..2239734 100644
+--- a/zig/src/families/inkling2/mini_native.zig
++++ b/zig/src/families/inkling2/mini_native.zig
+@@ -11,6 +11,9 @@ const snap = @import("mini_snap.zig");
+ const dspark = @import("mini_dspark.zig");
+ const dflash = @import("mini_dflash.zig");
+ const mini_vision = @import("mini_vision.zig");
++const mini_pages = @import("mini_pages.zig");
++const mini_host = @import("mini_host.zig");
++const attn = @import("kernels.zig");
+ 
+ pub const model_type = "inkling2_loop";
+ pub const formats: []const []const u8 = &.{"modelopt-nvfp4"};
+@@ -39,8 +42,17 @@ pub const Loaded = struct {
+     deinit: *const fn (*anyopaque) void,
+     target: *be.Mini,
+     vision: ?*mini_vision.Images = null,
++    /// TF_INKLING2_SHARED_KV=1: whole caches on pages leased per request through the server's KV ledger.
++    shared_pages: ?struct { fixed_bytes: u64, scratch: u64, token_bytes: u64, page_tokens: u32, lookahead: u32, lease_fixed: u64 = 0, host_bytes: u64 = 0 } = null,
+ };
+ 
++/// TF_INKLING2_SHARED_KV=1: the whole caches on VMM pages each stream maps as it writes (mini_pages.zig), leased per
++/// request, so --parallel 8 streams share one budget instead of each holding a whole window; snapshots share pages.
++fn sharedKvOn() bool {
++    const v = std.c.getenv("TF_INKLING2_SHARED_KV") orelse return false;
++    return v[0] == '1';
++}
++
+ const Owned = struct { gpa: std.mem.Allocator, w: wts.Weights, k: mm.Kernels, x: be.Draws, s: cuda.Stream, m: mm.Model, b: be.Mini, v: ?*mini_vision.Images = null };
+ 
+ /// Streams to allocate in `room`: as asked, else (auto) the most that fit; a fixed count past them refuses.
+@@ -60,17 +72,17 @@ const Plan = struct {
+     d: *const cuda.Driver,
+     context: usize,
+     kv8: bool,
++    shared_kv: bool,
+ 
+     fn bytes(p: Plan, n: usize) !u64 {
+         const o = p.own;
+-        return try mm.Model.openBytes(o.gpa, p.d, o.s, &o.w, &o.k, p.context, n, p.kv8) + be.Mini.openBytes(o.w.config.text.unpadded_vocab, o.w.config.text.vocab, n);
++        return try mm.Model.openBytes(o.gpa, p.d, o.s, &o.w, &o.k, p.context, n, p.kv8, p.shared_kv) + be.Mini.openBytes(o.w.config.text.unpadded_vocab, o.w.config.text.vocab, n);
+     }
+ };
+ 
+ /// What open refuses before any weight is read: --loops and captured kernels (--drafter: the host, drafter_refusal).
+ /// `drafts` is the server's default on: with no head it drafts nothing (facts: mtp and copies off).
+ fn refuse(kernels: ?[]const u8, o: Options) !void {
+-    if (o.loops != null) return error.Inkling2MiniLoopsFixed;
+     if (kernels != null) return error.CapturedKernels;
+     if (o.lanes_fixed and o.lanes > be.round_rows) return error.ParallelPastRound;
+ }
+@@ -78,7 +90,9 @@ fn refuse(kernels: ?[]const u8, o: Options) !void {
+ /// The checkpoint, the kernels and every stream's caches.
+ pub fn open(gpa: std.mem.Allocator, io: std.Io, ctx: *const cuda.Context, dir: []const u8, kernels: ?[]const u8, o: Options) !Loaded {
+     try refuse(kernels, o);
+-    const context = try be.capacity(o.context);
++    wts.passes_flag = o.loops;
++    const shared_kv = sharedKvOn();
++    const context = try be.capacity(o.context); // shared KV rounds only the slots' ring (mini_model sharedRing)
+     const own = try gpa.create(Owned);
+     errdefer gpa.destroy(own);
+     own.gpa = gpa;
+@@ -91,7 +105,7 @@ pub fn open(gpa: std.mem.Allocator, io: std.Io, ctx: *const cuda.Context, dir: [
+     errdefer own.x.deinit();
+     own.s = try cuda.Stream.init(ctx.d, false);
+     errdefer own.s.deinit();
+-    const plan: Plan = .{ .own = own, .d = ctx.d, .context = context, .kv8 = o.kv8 };
++    const plan: Plan = .{ .own = own, .d = ctx.d, .context = context, .kv8 = o.kv8, .shared_kv = shared_kv };
+     const room: u64 = if (o.room) |r| r.read(r.ctx) orelse 0 else std.math.maxInt(u64);
+     const n = fit(room, o.lanes, o.lanes_fixed, plan) catch |e| {
+         if (e == error.ParallelPastMemory) {
+@@ -100,7 +114,17 @@ pub fn open(gpa: std.mem.Allocator, io: std.Io, ctx: *const cuda.Context, dir: [
+         }
+         return e;
+     };
+-    own.m = try mm.Model.init(gpa, ctx.d, own.s, &own.w, &own.k, context, n, o.kv8);
++    own.m = try mm.Model.init(gpa, ctx.d, own.s, &own.w, &own.k, context, n, o.kv8, shared_kv, ctx.device);
++    // FP8 attention copies built (TF_INKLING2_ATTN_FP8=1): every forward reads them (mini_visit `a = m.attn8`), and
++    // the bf16 projections were read only to make them, so they go (TF_INKLING2_FREE_BF16=0 keeps them)
++    if (own.m.attn8 != null and wts.freeBf16On()) {
++        const before = own.w.bytes;
++        for (own.w.layers) |*L| {
++            _ = own.w.freeAt(L.attn.all.codes); // the fused input projections; qx and the parts are views into it
++            _ = own.w.freeAt(L.attn.wo.codes);
++        }
++        std.log.info("Inkling 2 Mini: {d:.2} GiB of bf16 attention projections freed (FP8 copies serve; TF_INKLING2_FREE_BF16=0 keeps them)", .{gib(before - own.w.bytes)});
++    }
+     errdefer own.m.deinit();
+     own.b = try be.Mini.init(gpa, ctx.d, &own.m, &own.k, &own.x, own.s, own.w.config.image_token);
+     errdefer own.b.deinit();
+@@ -108,6 +132,23 @@ pub fn open(gpa: std.mem.Allocator, io: std.Io, ctx: *const cuda.Context, dir: [
+     own.m.vision = own.v;
+     own.b.vision = own.v;
+     if (own.v) |vis| std.log.info("Inkling 2 Mini vision: {d} layers, {d:.2} GiB weights, up to {d} image tokens / {d} images", .{ vis.c.layers, gib(vis.w.bytes), vis.limits.image_tokens, vis.limits.max_images });
++    if (own.m.pages != null and o.kv8) {
++        // upstream grows its fp8 expand scratch from free device memory as prompts grow; here that memory is the
++        // page ledger's, so one scratch is made now and counted with the model
++        const kvh: u32 = own.w.config.text.local.kv;
++        const keys = attn.kv8FixedKeys(own.m.full.ring, kvh);
++        attn.kv8Fix(if (keys > 0) try own.m.allocLate(attn.kv8FixedBytes(keys, kvh)) else 0, keys, kvh);
++        std.log.info("Inkling 2 Mini shared KV: fp8 expand scratch for prompts up to {d} tokens, {d:.2} GiB (TF_INKLING2_FA2_KV8_EXPAND_GIB); longer prompts read the fp8 cache directly", .{ keys, gib(attn.kv8FixedBytes(keys, kvh)) });
++    }
++    if (own.m.pages != null) {
++        const want = mini_host.wantedBytes();
++        if (want > 0) {
++            own.m.host = try mini_host.Arena.init(gpa, ctx.d, want);
++            try own.m.hostStage(snap.splitBytes(&own.m, context)[1]);
++            std.log.info("Inkling 2 Mini host KV: prompt states in {d:.1} GiB of pinned host memory (TF_INKLING2_KV_HOST_GIB), not on the card", .{gib(own.m.host.?.bytes())});
++        }
++    }
++    if (own.m.pages) |p| std.log.info("Inkling 2 Mini shared KV: whole caches on {d} MiB pages, {d} positions a page, {d:.2} GiB a full window, leased per request", .{ p.g.page_bytes >> 20, p.g.rowsPerPage(), gib(p.g.bytesAt(context)) });
+     std.log.info("Inkling 2 Mini: {d} visits a token ({d} sliding, {d} full, {d} conv slots a stream), {d} streams of {d} positions ({s} caches), {d:.2} GiB of weights", .{ own.w.plan.visits.len, own.w.plan.visits.count(.sliding), own.w.plan.visits.count(.full), own.w.plan.visits.count(.conv), n, context, if (o.kv8) "fp8" else "bf16", gib(own.w.bytes) });
+     return .{
+         .backend = own.b.backend(),
+@@ -119,6 +160,16 @@ pub fn open(gpa: std.mem.Allocator, io: std.Io, ctx: *const cuda.Context, dir: [
+         .deinit = release,
+         .target = &own.b,
+         .vision = own.v,
++        .shared_pages = if (own.m.pages) |p| .{
++            .fixed_bytes = 0, // every stream's own state is allocated already
++            .scratch = (1 + p.cap + p.g.slots * p.g.slotPlanes() * p.keep) * p.g.page_bytes, // zero page, pool, kept slot pages
++            // cache pages by the lease unit; extra (scale) pages, larger, priced per position plus one a plane of rounding
++            .token_bytes = p.g.cachePlanesBytes() / p.g.rowsPerPage() + p.g.extraBytesPerRow(),
++            .page_tokens = @intCast(p.g.rowsPerPage()),
++            .lease_fixed = p.g.extra * p.g.page_bytes,
++            .host_bytes = if (own.m.host) |h| h.bytes() else 0,
++            .lookahead = be.verify_rows,
++        } else null,
+     };
+ }
+ 
+@@ -184,6 +235,17 @@ pub fn snap_drop(ptr: *anyopaque, saved: *anyopaque) void {
+     mini(ptr).dropState(@ptrCast(@alignCast(saved)));
+ }
+ 
++/// Shared KV: a state is charged its copies and the pages no earlier kept state holds (snap_bytes stays the bound).
++pub fn snap_charged(ptr: *anyopaque, saved: *anyopaque) u64 {
++    _ = ptr;
++    return snap.charged(@ptrCast(@alignCast(saved)));
++}
++
++/// Shared KV: pages kept states hold after the state charged for them was dropped, inside the cache's budget.
++pub fn snap_spare(ptr: *anyopaque) u64 {
++    return snap.spare(mini(ptr).m);
++}
++
+ /// Whether a request's caches could start now (the lane host's admission, on its engine thread).
+ pub fn fits(p: *anyopaque, prompt: u32, max_tokens: u32) bool {
+     const own: *const Owned = @ptrCast(@alignCast(p));
+@@ -197,7 +259,9 @@ fn gib(b: u64) f64 {
+ /// A request or load this engine refuses, in words; null: none of its own.
+ pub fn explain(_: ?*anyopaque, err: anyerror) ?[]const u8 {
+     return switch (err) {
++        error.Inkling2PagesUnaligned => "TF_INKLING2_SHARED_KV=1: this GPU's VMM page size does not divide a cache plane",
+         error.Inkling2MiniLoopsFixed => "--loops: Inkling 2 Mini runs the passes its loop_config names (3 over layers 6 to 17); serve without --loops",
++        error.Inkling2Passes => "--loops / TF_INKLING2_PASSES: Inkling 2 Mini runs 3 or more loop passes (a whole number; the drafters read visits 5, 23 and 41)",
+         error.Inkling2MiniImages => "images: serve with --vision to enable Inkling 2 Mini's vision tower, or send text parts only",
+         error.Inkling2VisionLimits => "--vision: --vision-image-tokens and --vision-max-images must both be positive",
+         error.UnsupportedInkling2VisionConfig => "--vision: unsupported vision_config layout (expected patch 20, merge 2, head_dim 64)",
+@@ -251,8 +315,8 @@ test "Inkling 2 Mini open: --loops and captured kernels are refused by name befo
+     const base: Options = .{ .context = 4096, .drafts = false };
+     try refuse(null, base);
+     var o = base;
+-    o.loops = 3;
+-    try std.testing.expectError(error.Inkling2MiniLoopsFixed, refuse(null, o));
++    o.loops = 5; // a pass count is the load's to check (mini_weights passesWanted)
++    try refuse(null, o);
+     o = base;
+     o.drafts = true; // the server's default: nothing to draft with, not a refusal
+     try refuse(null, o);
+@@ -262,8 +326,7 @@ test "Inkling 2 Mini open: --loops and captured kernels are refused by name befo
+     var d: cuda.Driver = undefined;
+     const ctx: cuda.Context = .{ .d = &d, .handle = undefined, .device = 0 };
+     o = base;
+-    o.loops = 2;
+-    try std.testing.expectError(error.Inkling2MiniLoopsFixed, open(failing.allocator(), std.testing.io, &ctx, "/nonexistent", null, o));
++    try std.testing.expectError(error.CapturedKernels, open(failing.allocator(), std.testing.io, &ctx, "/nonexistent", "dir", o));
+     try std.testing.expectEqual(@as(usize, 0), failing.allocations);
+ }
+ 
+diff --git a/zig/src/families/inkling2/mini_pages.zig b/zig/src/families/inkling2/mini_pages.zig
+new file mode 100644
+index 0000000..d2fd409
+--- /dev/null
++++ b/zig/src/families/inkling2/mini_pages.zig
+@@ -0,0 +1,791 @@
++//! Inkling 2 Mini's whole (global) caches on CUDA VMM pages (TF_INKLING2_SHARED_KV=1): the model's own layout, a
++//! visit's K or V at [slots][kv][ring][128] bf16, behind one reserved address range, so every kernel and graph sees
++//! the addresses and strides it always had. Each page is either the shared zero page (mapped read-only: a page no
++//! stream has written yet) or a physical page of its own, made when a forward is about to write its rows (`ensure`).
++//! A prompt snapshot keeps its pages by reference instead of copying them; a later write to a page a snapshot holds
++//! copies that page first (copy on write). Streams therefore hold only the pages their rows reach, and the server's
++//! ledger leases them per request (lanes share one budget instead of each reserving a whole window).
++const std = @import("std");
++const cuda = @import("cuda");
++const A = std.mem.Allocator;
++
++/// Bytes a cached position takes in one K or V plane (a key head's 128 bf16).
++pub const row_bytes = 2 * 128;
++
++/// A slot's window, in positions, rounded up so each plane is whole pages (up to 4 MiB pages).
++pub fn alignContext(context: usize) usize {
++    return alignRows(context, row_bytes);
++}
++
++/// `context` rounded up so a plane of `row`-byte positions is whole pages (up to 4 MiB pages).
++pub fn alignRows(context: usize, row: usize) usize {
++    return std.mem.alignForward(usize, context, @max(1, (4 << 20) / row));
++}
++
++pub const Geometry = struct {
++    visits: usize, // whole-cache visits (Mini: 8)
++    slots: usize,
++    heads: usize, // key heads a plane (Mini: 8 planes of one head, or 1 plane of all 8 interleaved)
++    ring: usize, // positions a plane holds
++    page_bytes: usize,
++    row: usize = row_bytes, // a position's bytes in a cache plane
++    extra: usize = 0, // planes a slot has past its caches' (fp8: a scale plane a visit-side), [extra][slots] after them
++    xrow: usize = row_bytes, // a position's bytes in an extra plane
++
++    fn cachePlanes(g: Geometry) usize {
++        return g.visits * 2 * g.heads;
++    }
++
++    /// Planes of one slot: each visit's K and V for every key head, then its extra planes.
++    pub fn slotPlanes(g: Geometry) usize {
++        return g.cachePlanes() + g.extra;
++    }
++
++    pub fn planes(g: Geometry) usize {
++        return g.slotPlanes() * g.slots;
++    }
++
++    /// Extra plane `e` of `slot`, past every slot's cache planes.
++    pub fn extraPlane(g: Geometry, e: usize, slot: usize) usize {
++        return g.cachePlanes() * g.slots + e * g.slots + slot;
++    }
++
++    fn isExtra(g: Geometry, p: usize) bool {
++        return p >= g.cachePlanes() * g.slots;
++    }
++
++    /// A cache plane's pages, positions a page and pages through `rows` (the lease unit).
++    pub fn pagesPerPlane(g: Geometry) usize {
++        return g.ring * g.row / g.page_bytes;
++    }
++
++    pub fn rowsPerPage(g: Geometry) usize {
++        return g.page_bytes / g.row;
++    }
++
++    pub fn pagesFor(g: Geometry, rows: usize) usize {
++        return std.math.divCeil(usize, rows, g.rowsPerPage()) catch unreachable;
++    }
++
++    /// The same for plane `p`, a cache plane or an extra one.
++    pub fn rowsPerPageOf(g: Geometry, p: usize) usize {
++        return g.page_bytes / (if (g.isExtra(p)) g.xrow else g.row);
++    }
++
++    pub fn pagesPerPlaneOf(g: Geometry, p: usize) usize {
++        return g.ring / g.rowsPerPageOf(p);
++    }
++
++    pub fn pagesForOf(g: Geometry, p: usize, rows: usize) usize {
++        return std.math.divCeil(usize, rows, g.rowsPerPageOf(p)) catch unreachable;
++    }
++
++    fn extraPages(g: Geometry) usize {
++        return if (g.extra == 0) 0 else g.ring * g.xrow / g.page_bytes;
++    }
++
++    /// Page addresses of every plane: the cache planes', then the extra planes'.
++    pub fn totalPages(g: Geometry) usize {
++        return g.cachePlanes() * g.slots * g.pagesPerPlane() + g.extra * g.slots * g.extraPages();
++    }
++
++    /// The plane of (visit, side, slot, head) in the model's order: visit, then side, then [slots][kv].
++    pub fn plane(g: Geometry, visit: usize, side: usize, slot: usize, head: usize) usize {
++        return ((visit * 2 + side) * g.slots + slot) * g.heads + head;
++    }
++
++    /// The `j`th plane of `slot` (its visits, sides and heads in order, then its extra planes).
++    pub fn slotPlane(g: Geometry, slot: usize, j: usize) usize {
++        if (j >= g.cachePlanes()) return g.extraPlane(j - g.cachePlanes(), slot);
++        const head = j % g.heads;
++        const side = (j / g.heads) % 2;
++        const visit = j / (2 * g.heads);
++        return g.plane(visit, side, slot, head);
++    }
++
++    pub fn pageIndex(g: Geometry, p: usize, page: usize) usize {
++        const c = g.cachePlanes() * g.slots;
++        if (p < c) return p * g.pagesPerPlane() + page;
++        return c * g.pagesPerPlane() + (p - c) * g.extraPages() + page;
++    }
++
++    /// A slot's cache-plane bytes a page column (the lease unit's bytes) and its extra planes' bytes a position.
++    pub fn cachePlanesBytes(g: Geometry) usize {
++        return g.cachePlanes() * g.page_bytes;
++    }
++
++    pub fn extraBytesPerRow(g: Geometry) usize {
++        return g.extra * g.xrow;
++    }
++
++    /// Device bytes of a slot's pages through `rows` positions (a lease's or a snapshot's charge).
++    pub fn bytesAt(g: Geometry, rows: usize) usize {
++        const xp = if (g.extra == 0) 0 else std.math.divCeil(usize, rows, g.page_bytes / g.xrow) catch unreachable;
++        return (g.cachePlanes() * g.pagesFor(rows) + g.extra * xp) * g.page_bytes;
++    }
++};
++
++const Page = struct {
++    handle: u64,
++    refs: std.atomic.Value(usize) = .init(1),
++    // the prompt cache's charge (under Pages.pool_lock): snapshots holding the page, and the one charged for it
++    // (0: none; `orphan`: its charged snapshot was dropped while others still hold it, counted in Pages.orphan_bytes)
++    snaps: u32 = 0,
++    owner: u64 = 0,
++
++    fn retain(p: *Page) void {
++        _ = p.refs.fetchAdd(1, .monotonic);
++    }
++
++    /// The last holder gives the physical page back to `pages` (its pool, else the driver).
++    fn release(page: *Page, pages: *Pages) void {
++        if (page.refs.fetchSub(1, .acq_rel) != 1) return;
++        pages.recycle(page.handle);
++        pages.a.destroy(page);
++    }
++};
++
++/// Released physical pages kept for reuse (no cuMemCreate/cuMemRelease on the serving path), at most this many: they
++/// are charged to the ledger's scratch, beside the zero page.
++pub const pool_cap = 128;
++/// Pages a copy-on-write batch makes private with one stream synchronize (a slot's planes: one page each).
++pub const batch = 128;
++
++/// Page.owner of a page whose charged snapshot is gone while other snapshots still hold it.
++const orphan = std.math.maxInt(u64);
++
++/// A slot's whole pages below `at` positions, held by reference (a prompt snapshot's whole caches; the rows of a partly
++/// filled last page are copied with the state, so a slot never writes into a page a snapshot holds). `charged`: the
++/// bytes of the pages no other snapshot held when it was made (each physical page is charged to one snapshot only).
++pub const Snapshot = struct {
++    from: *Pages,
++    at: usize,
++    pages: []*Page, // slotPlanes x pagesFor(at), plane-major
++    id: u64,
++    charged: usize,
++
++    /// Needs the engine's CUDA context current on the calling thread (a last release may free a physical page).
++    pub fn deinit(s: Snapshot) void {
++        const p = s.from;
++        p.lockPool();
++        for (s.pages) |page| {
++            page.snaps -= 1;
++            if (page.owner == s.id) {
++                if (page.snaps > 0) { // still held by later snapshots: its bytes stay in the budget as spare
++                    page.owner = orphan;
++                    p.orphan_bytes += p.g.page_bytes;
++                } else page.owner = 0;
++            } else if (page.owner == orphan and page.snaps == 0) {
++                page.owner = 0;
++                p.orphan_bytes -= p.g.page_bytes;
++            }
++        }
++        p.unlockPool();
++        for (s.pages) |page| page.release(p);
++        p.a.free(s.pages);
++    }
++};
++
++pub const Pages = struct {
++    a: A,
++    d: *const cuda.Driver,
++    vmm: cuda.arena.Vmm,
++    g: Geometry,
++    mapped: []?*Page, // null: the zero page
++    zero: u64, // the zero page's physical handle
++    read_only: bool, // the zero page is mapped read-only (a stray write faults instead of spreading)
++    pool: [pool_cap]u64 = undefined, // released physical pages kept for reuse
++    pooled: usize = 0,
++    /// Released pages kept at most (TF_INKLING2_PAGE_POOL, up to pool_cap): each is charged to the ledger's scratch.
++    cap: usize = pool_cap,
++    /// TF_INKLING2_PAGE_KEEP=1 (default): pages released past the pool stay made here instead of going back to the
++    /// driver, so a request's pages never cost cuMemCreate/cuMemRelease once the pool has seen its peak. They are only
++    /// ever pages a lease or a kept state held, so they stay inside the ledger's budget.
++    extra: std.ArrayList(u64) = .empty,
++    keep_all: bool = true,
++    // guards the pool and the cache's charge (snaps, owner, orphan_bytes). A snapshot may be dropped on another thread
++    // than the engine's, but with the engine's CUDA context current: a release past the pool frees physical memory.
++    pool_lock: std.atomic.Value(bool) = .init(false),
++    next_snapshot: u64 = 1,
++    /// Bytes of pages that only snapshots hold whose charged snapshot was dropped: the prompt cache counts them as its
++    /// family's spare storage, so its budget always covers every page a kept state holds.
++    orphan_bytes: usize = 0,
++    /// Pages a plane each slot keeps between its prompts (TF_INKLING2_SLOT_PAGES, default 1: its first 8,192 positions),
++    /// charged to the ledger's scratch; a short prompt then maps nothing.
++    keep: usize = 1,
++    /// TF_INKLING2_SNAP_SHARE_PARTIAL=1 (dev: to exercise copy on write): snapshots hold the partly filled last page too
++    /// instead of copying its rows, so a restored slot's first write copies that page.
++    share_partial: bool = false,
++    trace: bool = false,
++    stats: struct { ns: [3]u64 = @splat(0), calls: [3]u64 = @splat(0), fresh: u64 = 0, copies: u64 = 0, released: u64 = 0 } = .{},
++
++    /// Reserve every plane's addresses and map the zero page under each of its pages.
++    /// `row`: a position's bytes in a plane; `extra`: planes a slot has past its caches' (fp8 scale groups).
++    pub fn open(a: A, d: *const cuda.Driver, device: cuda.abi.Device, visits: usize, slots: usize, heads: usize, ring: usize, row: usize, extra: usize, xrow: usize) !*Pages {
++        const p = try a.create(Pages);
++        errdefer a.destroy(p);
++        var vmm = try cuda.arena.Vmm.load(d, device);
++        errdefer vmm.close();
++        const g: Geometry = .{ .visits = visits, .slots = slots, .heads = heads, .ring = ring, .page_bytes = vmm.granularity, .row = row, .extra = extra, .xrow = xrow };
++        if (row == 0 or g.page_bytes % row != 0 or ring * row % g.page_bytes != 0) return error.Inkling2PagesUnaligned;
++        if (extra > 0 and (xrow == 0 or g.page_bytes % xrow != 0 or ring * xrow % g.page_bytes != 0)) return error.Inkling2PagesUnaligned;
++        const mapped = try a.alloc(?*Page, g.totalPages());
++        errdefer a.free(mapped);
++        @memset(mapped, null);
++        // `batch` more pages of addresses: the copy targets while pages turn private
++        try vmm.reserveRange((mapped.len + batch) * g.page_bytes);
++        p.* = .{ .a = a, .d = d, .vmm = vmm, .g = g, .mapped = mapped, .zero = 0, .read_only = true };
++        if (std.c.getenv("TF_INKLING2_SLOT_PAGES")) |v| p.keep = @min(g.pagesPerPlane(), std.fmt.parseInt(usize, std.mem.span(v), 10) catch 1);
++        if (std.c.getenv("TF_INKLING2_PAGE_KEEP")) |v| p.keep_all = v[0] != '0';
++        if (std.c.getenv("TF_INKLING2_PAGE_POOL")) |v| p.cap = @min(pool_cap, std.fmt.parseInt(usize, std.mem.span(v), 10) catch pool_cap);
++        p.trace = if (std.c.getenv("TF_INKLING2_PAGES_TRACE")) |v| v[0] == '1' else false;
++        p.share_partial = if (std.c.getenv("TF_INKLING2_SNAP_SHARE_PARTIAL")) |v| v[0] == '1' else false;
++        p.zero = try p.vmm.allocPhysical(d, g.page_bytes);
++        errdefer p.vmm.freePhysical(p.zero, g.page_bytes);
++        {
++            // clear the zero page through the copy address once
++            const copy_va = p.address(mapped.len);
++            try p.vmm.mapPhysical(d, copy_va, g.page_bytes, p.zero);
++            defer p.vmm.unmapPhysical(d, copy_va, g.page_bytes) catch {};
++            try d.check(d.api.cuMemsetD8_v2(copy_va, 0, g.page_bytes), "clear the Inkling zero page");
++            try d.check(d.api.cuCtxSynchronize(), "clear the Inkling zero page"); // the memset is asynchronous
++        }
++        var done: usize = 0;
++        errdefer for (0..done) |i| p.vmm.unmapPhysical(d, p.address(i), g.page_bytes) catch {};
++        for (0..mapped.len) |i| {
++            try p.mapZero(i);
++            done += 1;
++        }
++        return p;
++    }
++
++    pub fn deinit(p: *Pages) void {
++        // the prompt cache drops its states first (cuda_host_close): spare bytes left here are a charge gone astray
++        if (p.orphan_bytes != 0) std.log.warn("Inkling KV pages: {d} MiB of kept states' pages still charged as spare at close", .{p.orphan_bytes >> 20});
++        _ = p.d.api.cuCtxSynchronize();
++        for (0..p.mapped.len) |i| {
++            p.vmm.unmapPhysical(p.d, p.address(i), p.g.page_bytes) catch {};
++            if (p.mapped[i]) |page| page.release(p);
++        }
++        for (p.pool[0..p.pooled]) |h| p.vmm.freePhysical(h, p.g.page_bytes);
++        for (p.extra.items) |h| p.vmm.freePhysical(h, p.g.page_bytes);
++        p.extra.deinit(p.a);
++        p.vmm.freePhysical(p.zero, p.g.page_bytes);
++        p.a.free(p.mapped);
++        p.vmm.close();
++        p.a.destroy(p);
++    }
++
++    /// The model's base address of (visit, side): [slots][kv][ring][128].
++    pub fn base(p: *const Pages, visit: usize, side: usize) u64 {
++        return p.address(p.g.pageIndex(p.g.plane(visit, side, 0, 0), 0));
++    }
++
++    /// Extra plane `e`'s base address (slot 0; slots follow at `ring * row` apart).
++    pub fn extraBase(p: *const Pages, e: usize) u64 {
++        return p.address(p.g.pageIndex(p.g.extraPlane(e, 0), 0));
++    }
++
++    fn address(p: *const Pages, index: usize) u64 {
++        return p.vmm.va + index * p.g.page_bytes;
++    }
++
++    fn mapZero(p: *Pages, index: usize) !void {
++        const at = p.address(index);
++        if (p.read_only) {
++            p.vmm.mapPhysicalAccess(p.d, at, p.g.page_bytes, p.zero, true) catch {
++                // a driver without read-only device mappings: the zero page stays writable (nothing writes it)
++                p.read_only = false;
++                return p.vmm.mapPhysical(p.d, at, p.g.page_bytes, p.zero);
++            };
++            return;
++        }
++        try p.vmm.mapPhysical(p.d, at, p.g.page_bytes, p.zero);
++    }
++
++    pub fn lockPool(p: *Pages) void {
++        while (p.pool_lock.cmpxchgWeak(false, true, .acquire, .monotonic) != null) std.atomic.spinLoopHint();
++    }
++
++    pub fn unlockPool(p: *Pages) void {
++        p.pool_lock.store(false, .release);
++    }
++
++    /// A released physical page: kept in the pool while it has room, else given back to the driver.
++    fn recycle(p: *Pages, handle: u64) void {
++        p.lockPool();
++        if (p.pooled < p.cap) {
++            p.pool[p.pooled] = handle;
++            p.pooled += 1;
++            p.unlockPool();
++            return;
++        }
++        if (p.keep_all) {
++            if (p.extra.append(p.a, handle)) {
++                p.unlockPool();
++                return;
++            } else |_| {} // no room to remember it: back to the driver below
++        }
++        p.unlockPool();
++        p.vmm.freePhysical(handle, p.g.page_bytes);
++    }
++
++    fn newPage(p: *Pages) !*Page {
++        const page = try p.a.create(Page);
++        errdefer p.a.destroy(page);
++        p.lockPool();
++        const pooled: ?u64 = if (p.pooled > 0) blk: {
++            p.pooled -= 1;
++            break :blk p.pool[p.pooled];
++        } else if (p.extra.items.len > 0) blk: {
++            break :blk p.extra.pop();
++        } else null;
++        p.unlockPool();
++        page.* = .{ .handle = pooled orelse try p.vmm.allocPhysical(p.d, p.g.page_bytes) };
++        return page;
++    }
++
++    fn temp(p: *const Pages, k: usize) u64 {
++        return p.address(p.mapped.len + k);
++    }
++
++    /// Back each page of `indices` (at most `batch`) with a page of its own. A shared page's rows are copied first (all
++    /// copies queued, then one synchronize); an unwritten one (the zero page) takes a page as it comes, as a cuMemAlloc'd
++    /// cache would: its rows are written before any is read. The stream is idle on entry.
++    fn privatize(p: *Pages, s: cuda.Stream, indices: []const usize) !void {
++        const len = p.g.page_bytes;
++        var news: [batch]*Page = undefined;
++        var copied: [batch]bool = @splat(false); // mapped at its copy address
++        var made: usize = 0;
++        var placed: usize = 0;
++        errdefer {
++            s.synchronize() catch {};
++            for (news[placed..made], copied[placed..made], placed..) |n, c, k| {
++                if (c) p.vmm.unmapPhysical(p.d, p.temp(k), len) catch {};
++                n.release(p);
++            }
++        }
++        var copies: usize = 0;
++        for (indices, 0..) |i, k| {
++            const n = try p.newPage();
++            news[k] = n;
++            made += 1;
++            if (p.mapped[i] == null) continue;
++            try p.vmm.mapPhysical(p.d, p.temp(k), len, n.handle);
++            copied[k] = true;
++            try p.d.check(p.d.api.cuMemcpyDtoDAsync_v2(p.temp(k), p.address(i), len, s.handle), "copy an Inkling KV page");
++            copies += 1;
++        }
++        if (copies > 0) try s.synchronize();
++        for (indices, 0..) |i, k| {
++            if (copied[k]) try p.vmm.unmapPhysical(p.d, p.temp(k), len);
++            copied[k] = false;
++            try p.vmm.unmapPhysical(p.d, p.address(i), len);
++            if (p.mapped[i]) |old| old.release(p); // a shared page: its other holders keep it
++            p.mapped[i] = null;
++            placed += 1; // from here the new page is this index's (or freed below), not the errdefer's
++            p.vmm.mapPhysical(p.d, p.address(i), len, news[k].handle) catch |e| {
++                news[k].release(p);
++                p.mapZero(i) catch {};
++                return e;
++            };
++            p.mapped[i] = news[k];
++        }
++        p.stats.fresh += made;
++        p.stats.copies += copies;
++    }
++
++    /// `slot`'s positions [start, end) are about to be written: each page they reach becomes the slot's own.
++    pub fn ensure(p: *Pages, s: cuda.Stream, slot: usize, start: usize, end: usize) !void {
++        return p.ensureFrom(s, slot, .{ start, start }, end);
++    }
++
++    /// `ensure` from starts[0] in the cache planes and starts[1] in the extra planes (pages of other sizes).
++    pub fn ensureFrom(p: *Pages, s: cuda.Stream, slot: usize, starts: [2]usize, end: usize) !void {
++        if (@min(starts[0], starts[1]) >= end) return;
++        if (end > p.g.ring or slot >= p.g.slots) return error.Inkling2PageRange;
++        const t0 = if (p.trace) clockNs() else 0;
++        defer if (p.trace) p.note(.ensure, t0);
++        var due: [batch]usize = undefined;
++        var n_due: usize = 0;
++        var drained = false;
++        for (0..p.g.slotPlanes()) |j| {
++            const pl = p.g.slotPlane(slot, j);
++            const start = starts[@intFromBool(j >= p.g.cachePlanes())];
++            if (start >= end) continue;
++            const first = start / p.g.rowsPerPageOf(pl);
++            const last = p.g.pagesForOf(pl, end);
++            for (first..last) |n| {
++                const i = p.g.pageIndex(pl, n);
++                if (p.mapped[i]) |page| if (page.refs.load(.acquire) == 1) continue;
++                if (!drained) {
++                    try s.synchronize(); // nothing may still read a page being replaced
++                    drained = true;
++                }
++                due[n_due] = i;
++                n_due += 1;
++                if (n_due == batch) {
++                    try p.privatize(s, due[0..n_due]);
++                    n_due = 0;
++                }
++            }
++        }
++        if (n_due > 0) try p.privatize(s, due[0..n_due]);
++    }
++
++    /// Give back the pages `slot` holds (its snapshots keep theirs) past its first `keep` a plane; within those, a page
++    /// a snapshot shares is swapped for one of the slot's own, so the next prompt writes its first rows without
++    /// mapping anything (`keep` 0: everything back, as before a restore). The stream is synchronized first.
++    pub fn releaseSlot(p: *Pages, s: cuda.Stream, slot: usize, keep: usize) !void {
++        const t0 = if (p.trace) clockNs() else 0;
++        var drained = false;
++        for (0..p.g.slotPlanes()) |j| {
++            const pl = p.g.slotPlane(slot, j);
++            for (0..p.g.pagesPerPlaneOf(pl)) |n| {
++                const i = p.g.pageIndex(pl, n);
++                const page = p.mapped[i] orelse continue;
++                if (n < keep and page.refs.load(.acquire) == 1) continue; // the slot's own: kept for its next prompt
++                if (!drained) {
++                    try s.synchronize();
++                    drained = true;
++                }
++                try p.vmm.unmapPhysical(p.d, p.address(i), p.g.page_bytes);
++                p.mapped[i] = null;
++                page.release(p);
++                p.stats.released += 1;
++                if (n < keep) {
++                    // a kept page only spares the next prompt a map: without one, the zero page (never an unmapped address)
++                    const fresh = p.newPage() catch {
++                        try p.mapZero(i);
++                        continue;
++                    };
++                    p.vmm.mapPhysical(p.d, p.address(i), p.g.page_bytes, fresh.handle) catch |e| {
++                        fresh.release(p);
++                        try p.mapZero(i);
++                        return e;
++                    };
++                    p.mapped[i] = fresh;
++                    p.stats.fresh += 1;
++                } else try p.mapZero(i);
++            }
++        }
++        if (p.trace) p.note(.release, t0);
++    }
++
++    pub const Stat = enum { ensure, release, restore };
++
++    fn clockNs() u64 {
++        var t: std.c.timespec = undefined;
++        _ = std.c.clock_gettime(.MONOTONIC, &t);
++        return @as(u64, @intCast(t.sec)) * 1_000_000_000 + @as(u64, @intCast(t.nsec));
++    }
++
++    /// TF_INKLING2_PAGES_TRACE=1: wall time and page work by kind, logged every 64 releases.
++    fn note(p: *Pages, kind: Stat, t0: u64) void {
++        const k = @intFromEnum(kind);
++        p.stats.ns[k] += clockNs() - t0;
++        p.stats.calls[k] += 1;
++        if (kind == .release and p.stats.calls[k] % 64 == 0) std.log.info("Inkling KV pages: ensure {d} calls {d:.1} ms, release {d} calls {d:.1} ms, restore {d} calls {d:.1} ms; pages made {d}, copied {d}, released {d}", .{
++            p.stats.calls[0], @as(f64, @floatFromInt(p.stats.ns[0])) / 1e6, p.stats.calls[1], @as(f64, @floatFromInt(p.stats.ns[1])) / 1e6, p.stats.calls[2], @as(f64, @floatFromInt(p.stats.ns[2])) / 1e6, p.stats.fresh, p.stats.copies, p.stats.released,
++        });
++    }
++
++    /// Pages a cache plane a snapshot at `at` positions holds: the whole ones below it, and the partly filled last one
++    /// too under share_partial.
++    pub fn snapPages(p: *const Pages, at: usize) usize {
++        return if (p.share_partial) p.g.pagesFor(at) else at / p.g.rowsPerPage();
++    }
++
++    /// The same for plane `pl`.
++    pub fn snapPagesOf(p: *const Pages, pl: usize, at: usize) usize {
++        return if (p.share_partial) p.g.pagesForOf(pl, at) else at / p.g.rowsPerPageOf(pl);
++    }
++
++    /// The first position a snapshot at `at` copies rather than shares, in the cache planes [0] and extra planes [1].
++    pub fn snapStart(p: *const Pages, at: usize) [2]usize {
++        const c = p.g.slotPlane(0, 0);
++        const x = if (p.g.extra > 0) p.g.extraPlane(0, 0) else c;
++        return .{ @min(at, p.snapPagesOf(c, at) * p.g.rowsPerPageOf(c)), @min(at, p.snapPagesOf(x, at) * p.g.rowsPerPageOf(x)) };
++    }
++
++    /// Bytes of a slot's pages a snapshot at `at` holds.
++    pub fn snapBytes(p: *const Pages, at: usize) usize {
++        var n: usize = 0;
++        for (0..p.g.slotPlanes()) |j| n += p.snapPagesOf(p.g.slotPlane(0, j), at);
++        return n * p.g.page_bytes;
++    }
++
++    /// `slot`'s whole pages below `at` positions, by reference (none for a prompt shorter than a page).
++    pub fn snapshot(p: *Pages, slot: usize, at: usize) !Snapshot {
++        if (at > p.g.ring or slot >= p.g.slots) return error.Inkling2PageRange;
++        const saved = try p.a.alloc(*Page, p.snapBytes(at) / p.g.page_bytes);
++        var held: usize = 0;
++        errdefer {
++            for (saved[0..held]) |page| page.release(p);
++            p.a.free(saved);
++        }
++        for (0..p.g.slotPlanes()) |j| {
++            const pl = p.g.slotPlane(slot, j);
++            for (0..p.snapPagesOf(pl, at)) |n| {
++                const page = p.mapped[p.g.pageIndex(pl, n)] orelse return error.Inkling2MissingPage;
++                page.retain();
++                saved[held] = page;
++                held += 1;
++            }
++        }
++        // charge each page to the first snapshot that holds it
++        p.lockPool();
++        defer p.unlockPool();
++        const id = p.next_snapshot;
++        p.next_snapshot += 1;
++        var charged: usize = 0;
++        for (saved) |page| {
++            if (page.snaps == 0) {
++                page.owner = id;
++                charged += p.g.page_bytes;
++            }
++            page.snaps += 1;
++        }
++        return .{ .from = p, .at = at, .pages = saved, .id = id, .charged = charged };
++    }
++
++    /// Make `slot` hold `saved`'s whole pages (shared) and, past them, only the pages it keeps of its own (the caller
++    /// copies the partly filled last page's rows into those).
++    pub fn restore(p: *Pages, s: cuda.Stream, slot: usize, saved: *const Snapshot) !void {
++        if (saved.from != p) return error.Inkling2PageRange;
++        if (saved.pages.len != p.snapBytes(saved.at) / p.g.page_bytes) return error.Inkling2PageRange;
++        const t0 = if (p.trace) clockNs() else 0;
++        defer if (p.trace) p.note(.restore, t0);
++        try p.releaseSlot(s, slot, p.keep);
++        try s.synchronize();
++        var k: usize = 0;
++        for (0..p.g.slotPlanes()) |j| {
++            const pl = p.g.slotPlane(slot, j);
++            for (0..p.snapPagesOf(pl, saved.at)) |n| {
++                const i = p.g.pageIndex(pl, n);
++                const page = saved.pages[k];
++                k += 1;
++                if (p.mapped[i] == page) continue; // already this snapshot's page
++                // unmapped before a page of the slot's own goes back: a pooled handle is never still mapped here
++                try p.vmm.unmapPhysical(p.d, p.address(i), p.g.page_bytes);
++                if (p.mapped[i]) |own| { // a kept page of the slot's own goes back for the shared one
++                    p.mapped[i] = null;
++                    own.release(p);
++                    p.stats.released += 1;
++                }
++                p.vmm.mapPhysical(p.d, p.address(i), p.g.page_bytes, page.handle) catch |e| {
++                    p.mapZero(i) catch {};
++                    return e;
++                };
++                page.retain();
++                p.mapped[i] = page;
++            }
++        }
++    }
++};
++
++test "Mini's whole caches: 8 visits a slot take 32 KiB a position, in whole 2 MiB pages a plane" {
++    const g: Geometry = .{ .visits = 8, .slots = 8, .heads = 8, .ring = alignContext(262144 + 1032), .page_bytes = 2 << 20 };
++    const t = std.testing;
++    try t.expectEqual(@as(usize, 278528), g.ring);
++    try t.expectEqual(@as(usize, 34), g.pagesPerPlane());
++    try t.expectEqual(@as(usize, 128), g.slotPlanes());
++    try t.expectEqual(@as(usize, 8192), g.rowsPerPage());
++    try t.expectEqual(@as(usize, 256 << 20), g.bytesAt(1));
++    try t.expectEqual(@as(usize, 8 << 30), g.bytesAt(262144));
++    // the model's order: visit, side, slot, head
++    try t.expectEqual(@as(usize, ((3 * 2 + 1) * 8 + 5) * 8 + 2), g.plane(3, 1, 5, 2));
++    try t.expectEqual(g.plane(3, 1, 5, 2), g.slotPlane(5, (3 * 2 + 1) * 8 + 2));
++}
++
++/// A VMM and driver in host memory for the pages' error paths: which handle each address maps, which handles live,
++/// and failures on demand (CUDA_ERROR_NOT_READY: Driver.check returns it without logging).
++const FakeVmm = struct {
++    const va0: u64 = 1 << 40;
++    const page: u64 = 2 << 20;
++    var maps: [160]u64 = undefined; // per page index (copy addresses past the slots'): the mapped handle (0: unmapped)
++    var live: [256]bool = undefined; // handle -> created and not released
++    var tags: [256]u32 = undefined; // handle -> what its rows hold (a copy carries the source's)
++    var copies: usize = 0;
++    var next: u64 = 1;
++    var fail_create: bool = false;
++    var fail_unmap: bool = false;
++
++    fn reset() void {
++        @memset(&maps, 0);
++        @memset(&live, false);
++        @memset(&tags, 0);
++        copies = 0;
++        next = 1;
++        fail_create = false;
++        fail_unmap = false;
++    }
++    fn index(addr: u64) usize {
++        return @intCast((addr - va0) / page);
++    }
++    fn create(h: *u64, _: usize, _: *const cuda.arena.Vmm.Prop, _: c_ulonglong) callconv(.c) cuda.abi.Result {
++        if (fail_create) return cuda.abi.error_not_ready;
++        h.* = next;
++        live[next] = true;
++        next += 1;
++        return cuda.abi.success;
++    }
++    fn release(h: u64) callconv(.c) cuda.abi.Result {
++        live[h] = false;
++        return cuda.abi.success;
++    }
++    fn map(addr: u64, _: usize, _: usize, h: u64, _: c_ulonglong) callconv(.c) cuda.abi.Result {
++        if (maps[index(addr)] != 0 or !live[h]) return 1;
++        maps[index(addr)] = h;
++        return cuda.abi.success;
++    }
++    fn unmap(addr: u64, _: usize) callconv(.c) cuda.abi.Result {
++        if (fail_unmap) return cuda.abi.error_not_ready;
++        if (maps[index(addr)] == 0) return 1;
++        maps[index(addr)] = 0;
++        return cuda.abi.success;
++    }
++    fn access(_: u64, _: usize, _: *const anyopaque, _: usize) callconv(.c) cuda.abi.Result {
++        return cuda.abi.success;
++    }
++    fn sync(_: cuda.abi.Stream) callconv(.c) cuda.abi.Result {
++        return cuda.abi.success;
++    }
++    fn copy(dst: u64, src: u64, _: usize, _: cuda.abi.Stream) callconv(.c) cuda.abi.Result {
++        const d = maps[index(dst)];
++        const s = maps[index(src)];
++        if (d == 0 or s == 0) return 1;
++        tags[d] = tags[s];
++        copies += 1;
++        return cuda.abi.success;
++    }
++
++    /// Pages over the fake: 1 visit, 2 slots, 1 key head, 2 pages a plane (4 planes, 8 page addresses).
++    fn open(a: A, d: *cuda.Driver) !*Pages {
++        reset();
++        d.api.cuStreamSynchronize = sync;
++        d.api.cuMemcpyDtoDAsync_v2 = @ptrCast(&copy);
++        var v: cuda.arena.Vmm = undefined;
++        v.api.create = create;
++        v.api.release = release;
++        v.api.map = map;
++        v.api.unmap = unmap;
++        v.api.setAccess = @ptrCast(&access);
++        v.device = 0;
++        v.prop = .{};
++        v.granularity = page;
++        v.va = va0;
++        v.va_len = maps.len * page;
++        const g: Geometry = .{ .visits = 1, .slots = 2, .heads = 1, .ring = 2 * page / row_bytes, .page_bytes = page };
++        const p = try a.create(Pages);
++        const mapped = try a.alloc(?*Page, g.planes() * g.pagesPerPlane());
++        @memset(mapped, null);
++        p.* = .{ .a = a, .d = d, .vmm = v, .g = g, .mapped = mapped, .zero = 0, .read_only = true };
++        p.zero = try p.vmm.allocPhysical(d, page);
++        for (0..mapped.len) |i| try p.mapZero(i);
++        return p;
++    }
++
++    /// Every page address maps what `mapped` says (the zero page for null), and no pooled handle is mapped anywhere.
++    fn consistent(p: *const Pages) !void {
++        for (p.mapped, 0..) |m, i| try std.testing.expectEqual(if (m) |pg| pg.handle else p.zero, maps[i]);
++        for (p.pool[0..p.pooled]) |h| for (maps) |m| try std.testing.expect(m != h);
++    }
++
++    fn close(p: *Pages) void {
++        for (p.mapped) |m| if (m) |pg| pg.release(p);
++        p.a.free(p.mapped);
++        p.a.destroy(p);
++    }
++};
++
++test "Mini's fp8 whole caches, heads interleaved: 2,048 positions a code page, a scale plane a visit-side" {
++    const ring = alignRows(262144 + 1032, 32);
++    const g: Geometry = .{ .visits = 8, .slots = 8, .heads = 1, .ring = ring, .page_bytes = 2 << 20, .row = 1024, .extra = 16, .xrow = 32 };
++    const t = std.testing;
++    try t.expectEqual(@as(usize, 393216), ring);
++    try t.expectEqual(@as(usize, 2048), g.rowsPerPage());
++    try t.expectEqual(@as(usize, 32), g.slotPlanes());
++    try t.expectEqual(@as(usize, 65536), g.rowsPerPageOf(g.extraPlane(0, 0)));
++    // a code page and a scale page a plane at the first position: 64 MiB; a full window 4.13 + 0.16 GiB
++    try t.expectEqual(@as(usize, 32 * (2 << 20)), g.bytesAt(1));
++    try t.expectEqual(@as(usize, (16 * 129 + 16 * 5) * (2 << 20)), g.bytesAt(262152));
++    try t.expectEqual(g.totalPages(), g.pageIndex(g.extraPlane(15, 7), g.pagesPerPlaneOf(g.extraPlane(15, 7)) - 1) + 1);
++    try t.expectEqual(@as(usize, 16 * 8 + 2 * 8 + 5), g.slotPlane(5, 16 + 2));
++}
++
++test "shared KV pages: a failed kept-page allocation at release leaves the zero page mapped, not a hole" {
++    const a = std.testing.allocator;
++    var d: cuda.Driver = undefined;
++    const p = try FakeVmm.open(a, &d);
++    defer FakeVmm.close(p);
++    const s: cuda.Stream = .{ .d = &d, .handle = null };
++    try p.ensure(s, 0, 0, 2 * p.g.rowsPerPage()); // slot 0: both pages of both planes its own
++    const snap = try p.snapshot(0, p.g.rowsPerPage()); // a prompt state holds the first page of each plane
++    defer snap.deinit();
++    FakeVmm.fail_create = true; // out of pages: the shared kept page cannot be swapped for a fresh one
++    try p.releaseSlot(s, 0, 1);
++    FakeVmm.fail_create = false;
++    try FakeVmm.consistent(p);
++    // the slot writes again from position 0: the zero page under it turns private as usual
++    try p.ensure(s, 0, 0, 1);
++    try FakeVmm.consistent(p);
++}
++
++test "shared KV pages: a failed unmap at restore keeps the slot's own page mapped and out of the pool" {
++    const a = std.testing.allocator;
++    var d: cuda.Driver = undefined;
++    const p = try FakeVmm.open(a, &d);
++    defer FakeVmm.close(p);
++    const s: cuda.Stream = .{ .d = &d, .handle = null };
++    try p.ensure(s, 0, 0, p.g.rowsPerPage());
++    const snap = try p.snapshot(0, p.g.rowsPerPage());
++    defer snap.deinit();
++    try p.ensure(s, 1, 0, p.g.rowsPerPage()); // slot 1 keeps a first page of its own a plane
++    const pooled = p.pooled;
++    FakeVmm.fail_unmap = true;
++    try std.testing.expectError(error.NotReady, p.restore(s, 1, &snap));
++    FakeVmm.fail_unmap = false;
++    try std.testing.expectEqual(pooled, p.pooled); // nothing recycled while still mapped
++    try FakeVmm.consistent(p);
++    try p.restore(s, 1, &snap); // the driver recovers: the snapshot's pages are mapped, the own ones pooled
++    try FakeVmm.consistent(p);
++    for (0..p.g.slotPlanes()) |j| try std.testing.expectEqual(snap.pages[j], p.mapped[p.g.pageIndex(p.g.slotPlane(1, j), 0)].?);
++}
++
++test "shared KV pages: copy on write gives the writer a copy and leaves the snapshot its page" {
++    const a = std.testing.allocator;
++    var d: cuda.Driver = undefined;
++    const p = try FakeVmm.open(a, &d);
++    defer FakeVmm.close(p);
++    p.share_partial = true; // TF_INKLING2_SNAP_SHARE_PARTIAL: the partly filled first page is shared, not copied
++    const s: cuda.Stream = .{ .d = &d, .handle = null };
++    try p.ensure(s, 0, 0, 100);
++    for (0..p.g.slotPlanes()) |j| FakeVmm.tags[p.mapped[p.g.pageIndex(p.g.slotPlane(0, j), 0)].?.handle] = @intCast(10 + j);
++    const snap = try p.snapshot(0, 100);
++    defer snap.deinit();
++    try std.testing.expectEqual(@as(usize, 1), p.snapPages(100));
++    try std.testing.expectEqual(@as(usize, 0), FakeVmm.copies);
++    // the stream writes on at 100, inside the shared page: it is copied for the slot first
++    try p.ensure(s, 0, 100, 101);
++    try std.testing.expectEqual(p.g.slotPlanes(), FakeVmm.copies);
++    try FakeVmm.consistent(p);
++    for (0..p.g.slotPlanes()) |j| {
++        const mine = p.mapped[p.g.pageIndex(p.g.slotPlane(0, j), 0)].?;
++        try std.testing.expect(mine != snap.pages[j]);
++        try std.testing.expectEqual(@as(u32, @intCast(10 + j)), FakeVmm.tags[mine.handle]); // the rows came along
++        try std.testing.expectEqual(@as(usize, 1), mine.refs.load(.acquire));
++        try std.testing.expect(FakeVmm.live[snap.pages[j].handle]); // the snapshot's page lives on
++    }
++    // a restore into slot 1 shares the page again, and its first write copies it again
++    try p.restore(s, 1, &snap);
++    try FakeVmm.consistent(p);
++    try p.ensure(s, 1, 100, 108);
++    try std.testing.expectEqual(2 * p.g.slotPlanes(), FakeVmm.copies);
++    try FakeVmm.consistent(p);
++    // the slot gives its pages back (none kept): the pool takes them, nothing it holds is still mapped
++    try p.releaseSlot(s, 0, 0);
++    try p.releaseSlot(s, 1, 0);
++    try FakeVmm.consistent(p);
++    try std.testing.expect(p.pooled >= 2 * p.g.slotPlanes());
++}
+diff --git a/zig/src/families/inkling2/mini_snap.zig b/zig/src/families/inkling2/mini_snap.zig
+index 4f48ba5..9d584f7 100644
+--- a/zig/src/families/inkling2/mini_snap.zig
++++ b/zig/src/families/inkling2/mini_snap.zig
+@@ -10,8 +10,14 @@ pub const Saved = struct {
+     at: u32,
+     visits: u32, // the plan's visit count it was made under (a state never crosses plans)
+     buf: cuda.DeviceBuffer,
++    pages: ?mini_pages.Snapshot = null, // shared KV: the whole caches' pages through `at`, held by reference
++    host: ?[]u32 = null, // TF_INKLING2_KV_HOST_GIB: the whole state in these pinned blocks (`eachState` whole, end to end)
++    arena: ?*mini_host.Arena = null, // the blocks' arena
+ };
+ 
++const mini_pages = @import("mini_pages.zig");
++const mini_host = @import("mini_host.zig");
++
+ /// Positions a sliding ring keeps at `at`: a later row reads keys from its position - window + 1 on.
+ pub fn tail(window: usize, at: usize) usize {
+     return @min(at, window - 1);
+@@ -29,29 +35,57 @@ fn convWidth(m: *const mm.Model, site: mm.Site) usize {
+ /// Each copy of `slot`'s state at `at`, in order: per visit K then V, each head's kept positions in runs of
+ /// consecutive ring rows (fp8 caches: each run's codes, then its scales); then the visit's four conv states.
+ pub fn each(m: *const mm.Model, slot: usize, at: usize, ctx: anytype, comptime f: fn (@TypeOf(ctx), dev: u64, off: usize, len: usize) anyerror!void) !void {
++    return eachState(m, slot, at, false, ctx, f);
++}
++
++/// `each`, or with `whole` every whole-cache row from 0 (a host state holds no pages: all of them are copied).
++pub fn eachState(m: *const mm.Model, slot: usize, at: usize, whole: bool, ctx: anytype, comptime f: fn (@TypeOf(ctx), dev: u64, off: usize, len: usize) anyerror!void) !void {
+     const rb = rowBytes(m);
+     const kvh: usize = m.c.local.kv;
+     var off: usize = 0;
+     for (m.w.plan.visits.slice(), 0..) |step, v| {
+         const full = step.of(.full) != null;
+         const len: usize = if (full) m.full.ring else m.sliding.ring;
+-        const from = if (full) 0 else at - tail(m.c.window, at);
+-        for (0..2) |side| for (0..kvh) |h| {
+-            const base = m.kv[side][v] + ((slot * kvh + h) * len) * rb;
+-            var p = from;
+-            while (p < at) {
+-                const row = p % len;
+-                const run = @min(at - p, len - row);
+-                try f(ctx, base + row * rb, off, run * rb);
+-                off += run * rb;
+-                if (m.kv8) { // the run's scales: an fp32 a position, [slots][kv][len] as the codes
+-                    const sb = m.kvs[side][v] + ((slot * kvh + h) * len + row) * 4;
+-                    try f(ctx, sb, off, run * 4);
+-                    off += run * 4;
++        // shared KV: a whole cache's whole pages stay shared (Saved.pages); only its partly filled last page's rows copy
++        const from = if (!full) at - tail(m.c.window, at) else if (m.shared_kv and !whole) m.pageStart(at) else 0;
++        const shared = full and m.shared_kv;
++        for (0..2) |side| {
++            if (shared and m.head_rows) {
++                // interleaved rows [slots][ring][kv][128]: the slot's rows [from, at) are one run (at <= ring)
++                if (from < at) {
++                    try f(ctx, m.kv[side][v] + (slot * len + from) * kvh * rb, off, (at - from) * kvh * rb);
++                    off += (at - from) * kvh * rb;
++                }
++            } else for (0..kvh) |h| {
++                const base = m.kv[side][v] + ((slot * kvh + h) * len) * rb;
++                var p = from;
++                while (p < at) {
++                    const row = p % len;
++                    const run = @min(at - p, len - row);
++                    try f(ctx, base + row * rb, off, run * rb);
++                    off += run * rb;
++                    if (m.kv8 and !shared) { // the run's scales: an fp32 a position, [slots][kv][len] as the codes
++                        const sb = m.kvs[side][v] + ((slot * kvh + h) * len + row) * 4;
++                        try f(ctx, sb, off, run * 4);
++                        off += run * 4;
++                    }
++                    p += run;
++                }
++            }
++            if (shared and m.kv8) {
++                if (m.srow != 0) { // a scale plane [slots][ring][kv]: rows past its own page start
++                    const sf = if (whole) 0 else m.scaleStart(at);
++                    const sr: usize = @as(usize, m.srow) * 4;
++                    if (sf < at) {
++                        try f(ctx, m.kvs[side][v] + (slot * len + sf) * sr, off, (at - sf) * sr);
++                        off += (at - sf) * sr;
++                    }
++                } else for (0..kvh) |h| { // dense scales [slots][kv][ring]: not on pages, every row through `at`
++                    try f(ctx, m.kvs[side][v] + (slot * kvh + h) * len * 4, off, at * 4);
++                    off += at * 4;
+                 }
+-                p += run;
+             }
+-        };
++        }
+         for (std.enums.values(mm.Site)) |site| {
+             const n = 3 * convWidth(m, site) * 4;
+             try f(ctx, m.conv[v][@intFromEnum(site)] + slot * n, off, n);
+@@ -60,6 +94,61 @@ pub fn each(m: *const mm.Model, slot: usize, at: usize, ctx: anytype, comptime f
+     }
+ }
+ 
++/// A host state's pieces (shared KV, whole): the whole caches' runs to `c.big` (few, long), every other piece (sliding
++/// tails, conv states: thousands, short) to `c.small`, each with its own running offset.
++fn eachSplit(m: *const mm.Model, slot: usize, at: usize, c: anytype) !void {
++    const Wrap = struct {
++        c: @TypeOf(c),
++        fn piece(w: @This(), dev: u64, _: usize, len: usize) anyerror!void {
++            return w.c.small(dev, len);
++        }
++    };
++    const rb = rowBytes(m);
++    const kvh: usize = m.c.local.kv;
++    for (m.w.plan.visits.slice(), 0..) |step, v| {
++        if (step.of(.full) == null) continue;
++        const len: usize = m.full.ring;
++        for (0..2) |side| {
++            if (m.head_rows) {
++                try c.big(m.kv[side][v] + slot * len * kvh * rb, at * kvh * rb);
++            } else for (0..kvh) |h| try c.big(m.kv[side][v] + ((slot * kvh + h) * len) * rb, at * rb);
++            if (m.kv8) {
++                if (m.srow != 0) {
++                    const sr: usize = @as(usize, m.srow) * 4;
++                    try c.big(m.kvs[side][v] + slot * len * sr, at * sr);
++                } else for (0..kvh) |h| try c.big(m.kvs[side][v] + (slot * kvh + h) * len * 4, at * 4);
++            }
++        }
++    }
++    // the rest in `each`'s order, its whole-cache pieces skipped
++    try eachState(m, slot, at, true, SkipFull(@TypeOf(Wrap{ .c = c })){ .m = m, .inner = .{ .c = c } }, SkipFull(@TypeOf(Wrap{ .c = c })).piece);
++}
++
++/// Pass every piece but the whole caches' (whose device addresses lie in the pages' reserved range).
++fn SkipFull(comptime W: type) type {
++    return struct {
++        m: *const mm.Model,
++        inner: W,
++        fn piece(s: @This(), dev: u64, off: usize, len: usize) anyerror!void {
++            const p = s.m.pages.?;
++            if (dev >= p.vmm.va and dev < p.vmm.va + p.vmm.va_len) return; // a whole-cache run: eachSplit's big
++            if (s.m.kv8 and s.m.dense_scales and isDense(s.m, dev)) return;
++            return W.piece(s.inner, dev, off, len);
++        }
++    };
++}
++
++fn isDense(m: *const mm.Model, dev: u64) bool {
++    for (m.w.plan.visits.slice(), 0..) |step, v| {
++        if (step.of(.full) == null) continue;
++        for (0..2) |side| {
++            const b = m.kvs[side][v];
++            if (dev >= b and dev < b + m.slots * m.full.ring * @as(usize, m.c.local.kv) * 4) return true;
++        }
++    }
++    return false;
++}
++
+ const Count = struct {
+     n: *usize,
+     fn add(c: Count, _: u64, _: usize, len: usize) anyerror!void {
+@@ -67,10 +156,68 @@ const Count = struct {
+     }
+ };
+ 
+-/// Bytes a state at `at` takes.
++/// Bytes a state at `at` takes (shared KV: its pages too, which it alone holds once its stream moves on; host states:
++/// whole blocks of every row).
+ pub fn bytes(m: *const mm.Model, at: usize) u64 {
++    if (m.host != null) return std.mem.alignForward(u64, wholeBytes(m, at), mini_host.block);
+     var n: usize = 0;
+     each(m, 0, at, Count{ .n = &n }, Count.add) catch unreachable;
++    return n + m.pageBytes(at);
++}
++
++/// A host state's two regions: the whole caches' runs, then the small pieces (staged through `Model.host_stage`).
++pub fn splitBytes(m: *const mm.Model, at: usize) [2]usize {
++    const C = struct {
++        n: *[2]usize,
++        fn big(c: @This(), _: u64, len: usize) anyerror!void {
++            c.n[0] += len;
++        }
++        fn small(c: @This(), _: u64, len: usize) anyerror!void {
++            c.n[1] += len;
++        }
++    };
++    var n: [2]usize = .{ 0, 0 };
++    eachSplit(m, 0, at, C{ .n = &n }) catch unreachable;
++    return n;
++}
++
++/// Host save and restore: whole-cache runs straight between their pages and the blocks (few, long copies); the
++/// small pieces gathered device to device in the staging buffer and moved in one region (thousands of short D2H copies
++/// were a measured cost inside a request's first token).
++const HostMove = struct {
++    m: *const mm.Model,
++    s: cuda.Stream,
++    copy: mini_host.Copy,
++    big_off: *usize,
++    small_off: *usize,
++    fn big(h: HostMove, dev: u64, len: usize) anyerror!void {
++        try h.copy.copy(dev, h.big_off.*, len);
++        h.big_off.* += len;
++    }
++    fn small(h: HostMove, dev: u64, len: usize) anyerror!void {
++        const st = h.m.host_stage + h.small_off.*;
++        const src = if (h.copy.out) dev else st;
++        const dst = if (h.copy.out) st else dev;
++        try h.m.d.check(h.m.d.api.cuMemcpyDtoDAsync_v2(dst, src, len, h.s.handle), "stage an Inkling state piece");
++        h.small_off.* += len;
++    }
++};
++
++fn hostMove(m: *const mm.Model, s: cuda.Stream, slot: usize, at: usize, arena: *mini_host.Arena, blocks: []const u32, out: bool) !void {
++    const n = splitBytes(m, at);
++    if (n[1] > m.host_stage_bytes) return error.Inkling2HostStage;
++    const copy: mini_host.Copy = .{ .d = m.d, .s = s, .arena = arena, .blocks = blocks, .out = out };
++    var big_off: usize = 0;
++    var small_off: usize = 0;
++    const h: HostMove = .{ .m = m, .s = s, .copy = copy, .big_off = &big_off, .small_off = &small_off };
++    if (!out) try copy.copy(m.host_stage, n[0], n[1]); // the small region into the stage first
++    try eachSplit(m, slot, at, h);
++    if (out) try copy.copy(m.host_stage, n[0], n[1]); // the gathered small pieces out after them
++}
++
++fn wholeBytes(m: *const mm.Model, at: usize) usize {
++    var n: usize = 0;
++    eachState(m, 0, at, true, Count{ .n = &n }, Count.add) catch unreachable;
+     return n;
+ }
+ 
+@@ -86,27 +233,68 @@ const Copy = struct {
+     }
+ };
+ 
++/// The storage a kept state holds: its copies, and (shared KV) the pages it alone was charged for.
++pub fn charged(k: *const Saved) u64 {
++    if (k.host) |h| return @as(u64, h.len) * mini_host.block;
++    return k.buf.len + if (k.pages) |sp| sp.charged else 0;
++}
++
++/// Bytes of pages kept states hold whose charged state is gone (the prompt cache's spare storage).
++pub fn spare(m: *const mm.Model) u64 {
++    const p = m.pages orelse return 0;
++    p.lockPool();
++    defer p.unlockPool();
++    return p.orphan_bytes;
++}
++
+ /// Copy `slot`'s state at `at` into new storage, queued on `s` behind the chunk that ends there.
+ pub fn save(gpa: std.mem.Allocator, m: *const mm.Model, s: cuda.Stream, slot: usize, at: u32) !*Saved {
+     if (at == 0 or at > m.context) return error.NotAtMark;
+     const k = try gpa.create(Saved);
+     errdefer gpa.destroy(k);
+-    k.* = .{ .at = at, .visits = @intCast(m.w.plan.visits.len), .buf = try cuda.DeviceBuffer.alloc(m.d, @max(bytes(m, at), 256)) };
++    if (m.host) |arena| {
++        // the whole state to pinned host blocks, queued behind the chunk (a later chunk waits for the copies)
++        const n = wholeBytes(m, at);
++        const blocks = try arena.take(std.math.divCeil(usize, n, mini_host.block) catch unreachable);
++        errdefer arena.give(blocks);
++        try hostMove(m, s, slot, at, arena, blocks, true);
++        k.* = .{ .at = at, .visits = @intCast(m.w.plan.visits.len), .buf = try cuda.DeviceBuffer.alloc(m.d, 256), .host = blocks, .arena = arena };
++        return k;
++    }
++    k.* = .{ .at = at, .visits = @intCast(m.w.plan.visits.len), .buf = try cuda.DeviceBuffer.alloc(m.d, @max(bytes(m, at) - m.pageBytes(at), 256)) };
+     errdefer k.buf.free();
+     try each(m, slot, at, Copy{ .m = m, .s = s, .buf = k.buf.ptr, .out = true }, Copy.copy);
++    if (m.pages) |p| k.pages = try p.snapshot(slot, at);
+     return k;
+ }
+ 
+ /// Make `slot` hold `k`'s state, queued on `s` before the next chunk; a state of another plan is refused.
+-pub fn restore(m: *const mm.Model, s: cuda.Stream, slot: usize, k: *const Saved) !void {
++pub fn restore(m: *mm.Model, s: cuda.Stream, slot: usize, k: *const Saved) !void {
++    m.promptForget(slot);
+     if (k.visits != m.w.plan.visits.len) return error.Inkling2StateOfAnotherPlan;
+     if (k.at > m.context) return error.PastContext;
++    if (k.host) |blocks| {
++        // fresh pages of the slot's own under every row (inside the request's lease), then the state copied in
++        const p = m.pages orelse return error.Inkling2StateOfAnotherPlan;
++        const arena = m.host orelse return error.Inkling2StateOfAnotherPlan;
++        try p.releaseSlot(s, slot, 0);
++        try p.ensure(s, slot, 0, k.at);
++        return hostMove(m, s, slot, k.at, arena, blocks, false);
++    }
++    if (m.pages) |p| {
++        const pages = if (k.pages) |*sp| sp else return error.Inkling2StateOfAnotherPlan;
++        try p.restore(s, slot, pages);
++        // the partly filled last page: rows of the slot's own, written by the copies below
++        try p.ensureFrom(s, slot, p.snapStart(k.at), k.at);
++    } else if (k.pages != null) return error.Inkling2StateOfAnotherPlan;
+     try each(m, slot, k.at, Copy{ .m = m, .s = s, .buf = k.buf.ptr, .out = false }, Copy.copy);
+ }
+ 
+ /// Free a state once the stream's queued copies of it are done.
+ pub fn drop(gpa: std.mem.Allocator, s: cuda.Stream, k: *Saved) void {
+     s.synchronize() catch {};
++    if (k.pages) |sp| sp.deinit();
++    if (k.host) |h| k.arena.?.give(h);
+     k.buf.free();
+     gpa.destroy(k);
+ }
+diff --git a/zig/src/families/inkling2/mini_visit.zig b/zig/src/families/inkling2/mini_visit.zig
+index c8a581e..54e9355 100644
+--- a/zig/src/families/inkling2/mini_visit.zig
++++ b/zig/src/families/inkling2/mini_visit.zig
+@@ -42,8 +42,9 @@ pub const Rows = struct {
+                 ints[2 * rows + at + j] = @intCast(i);
+             }
+             const slot: i64 = @intCast(ch.slot);
+-            for ([_]attn.Layer{ m.sliding, m.full }, 0..) |l, side| {
+-                segs[side][i] = .{ .row0 = @intCast(at), .n = @intCast(ch.tokens.len), .p0 = @intCast(ch.p0), .off = slot * kvw * l.ring };
++            for ([_]attn.Layer{ m.slideLayer(prompt), m.full }, 0..) |l, side| {
++                const own: i64 = if (side == 0 and prompt and m.ring_share) 0 else slot; // the prompt set has one slot
++                segs[side][i] = .{ .row0 = @intCast(at), .n = @intCast(ch.tokens.len), .p0 = @intCast(ch.p0), .pad = if (side == 1) m.fullPad() else 0, .off = own * kvw * l.ring };
+             }
+             cs[i] = .{ @intCast(at), @intCast(ch.tokens.len), @intCast(ch.slot), 0 };
+             last = @max(last, @as(u32, @intCast(ch.p0 + ch.tokens.len - 1)));
+@@ -80,8 +81,9 @@ pub const Rows = struct {
+         const kvw: i64 = @as(i64, m.c.local.kv) * m.c.local.dim;
+         const slot_i: i64 = @intCast(slot);
+         var segs: [2][1]attn.Seg = undefined;
+-        for ([_]attn.Layer{ m.sliding, m.full }, 0..) |l, side| {
+-            segs[side][0] = .{ .row0 = 0, .n = @intCast(rows), .p0 = @intCast(p0), .off = slot_i * kvw * l.ring };
++        for ([_]attn.Layer{ m.slideLayer(true), m.full }, 0..) |l, side| {
++            const own: i64 = if (side == 0 and m.ring_share) 0 else slot_i; // a tail is a prompt's: the prompt set
++            segs[side][0] = .{ .row0 = 0, .n = @intCast(rows), .p0 = @intCast(p0), .pad = if (side == 1) m.fullPad() else 0, .off = own * kvw * l.ring };
+         }
+         const cs = [1][4]i32{.{ 0, @intCast(rows), @intCast(slot), 0 }};
+         const group = m.c.local.q / m.c.local.kv;
+@@ -96,6 +98,60 @@ pub const Rows = struct {
+     }
+ };
+ 
++/// One prompt stream's global attention. Upstream's FA2 launch fuses the sink and gate and takes no partials, so it
++/// runs whole whatever the partials buffer's size; with FA2 (or the V2 prompt kernels it rides on) switched off, the
++/// bias table and the halves path below, the fold's bits.
++fn attendGlobal(m: *Model, k: *const Kernels, s: cuda.Stream, rows: attn.Rows, l: attn.Layer, stride: u32, cache: attn.Cache, rel_proj: u64, sink: u64, gate: u64, slot: usize, p0: usize) !void {
++    if (attn.fa2Prompt(cache))
++        return attn.attendRel(&k.attn, s, rows, l, stride, m.s.entries, m.s.qp, cache, m.s.relp, rel_proj, m.s.tab, m.s.part_o, m.s.part_ml, sink, gate, m.s.att);
++    try attn.relTable(&k.attn, s, rows, m.s.relp, rel_proj, m.s.tab);
++    return attendPrompt(m, k, s, rows, l, stride, cache, m.s.tab, sink, gate, m.s.att, slot, p0);
++}
++
++/// One prompt stream's global attention (TF_INKLING2_PROMPT_HALVES): the partials laid out by the chunks the rows
++/// actually reach (not the window's), in as few calls as the half-chunk partials buffer allows, usually one; a long
++/// prompt's last chunks take two or more, each over its own rows (kernels.zig attendPromptRows). Each row's partials
++/// and merge order are the same in any split, so the same bits.
++fn attendPrompt(m: *Model, k: *const Kernels, s: cuda.Stream, rows: attn.Rows, l: attn.Layer, stride: u32, cache: attn.Cache, tab: u64, sink: u64, gate: u64, out: u64, slot: usize, p0: usize) !void {
++    if (!mm.Model.promptHalvesOn())
++        return attn.attend(&k.attn, s, rows, l, stride, m.s.entries, m.s.qp, cache, tab, m.s.part_o, m.s.part_ml, sink, gate, out);
++    const n: usize = rows.rows;
++    const heads: usize = rows.heads;
++    const z: usize = attn.slotsFor(l, rows.last_pos + 1); // the chunks these rows reach
++    const parts: usize = @max(1, std.math.divCeil(usize, n * heads * z, m.s.entries) catch unreachable);
++    if (parts > max_prompt_parts) return error.Inkling2PromptParts;
++    // one call (every chunk short of ~139K rows' reach): the staged segments as they are, nothing uploaded
++    if (parts == 1)
++        return attn.attend(&k.attn, s, rows, l, @intCast(z), m.s.entries, m.s.qp, cache, tab, m.s.part_o, m.s.part_ml, sink, gate, out);
++    const per: usize = std.math.divCeil(usize, n, parts) catch unreachable;
++    const kvw: i64 = @as(i64, m.c.local.kv) * m.c.local.dim;
++    const off: i64 = @as(i64, @intCast(slot)) * kvw * l.ring;
++    var segs: [max_prompt_parts]attn.Seg = undefined;
++    for (0..parts) |i| {
++        const r0 = @min(n, i * per);
++        segs[i] = .{ .row0 = @intCast(r0), .n = @intCast(@min(n, r0 + per) - r0), .p0 = @intCast(p0 + r0), .pad = m.fullPad(), .off = off };
++    }
++    try m.upload(s, m.s.half_segs, std.mem.sliceAsBytes(segs[0..parts]));
++    const hd: usize = attn.head_dim;
++    for (0..parts) |i| {
++        const r0: usize = @intCast(segs[i].row0);
++        const cnt: usize = @intCast(segs[i].n);
++        if (cnt == 0) continue;
++        var hr = rows;
++        hr.rows = @intCast(cnt);
++        hr.segs = m.s.half_segs + i * @sizeOf(attn.Seg);
++        hr.pos = rows.pos + r0 * 4;
++        // the kernel indexes partials by its segment's rows (from r0), the merge by the call's (from 0)
++        const back_o = r0 * heads * z * hd * 4;
++        const back_ml = r0 * heads * z * 8;
++        const part_k = [2]u64{ m.s.part_o -% back_o, m.s.part_ml -% back_ml };
++        const part_m = [2]u64{ m.s.part_o, m.s.part_ml };
++        try attn.attendPromptRows(&k.attn, s, hr, l, @intCast(z), m.s.qp, cache, tab, part_k, part_m, sink + r0 * heads * 2, gate + r0 * heads * hd * 2, out + r0 * heads * hd * 2);
++    }
++}
++
++pub const max_prompt_parts = 8;
++
+ fn kvWidth(m: *const Model) usize {
+     return @as(usize, m.c.local.kv) * m.c.local.dim;
+ }
+@@ -509,10 +565,10 @@ fn visitOne(m: *Model, k: *const Kernels, s: cuda.Stream, r: *const Rows, v: u32
+             try proj(m, k, s, a.sink, xq_tail, o.sink, tn);
+         }
+         const tr = try Rows.stageTail(m, s, r.prompt_slot, r.prompt_p0 + tail0, tn);
+-        const tail_rows: attn.Rows = .{ .rows = @intCast(tn), .heads = t.local.q, .kv_heads = t.local.kv, .pos = m.s.pos, .seg_of = m.s.seg_of, .segs = m.s.segs[1], .tiles = m.s.tiles, .n_tiles = tr.n_tiles, .last_pos = tr.last_pos, .streams = 1, .off = tr.globalOff(m), .prompt = true };
++        const tail_rows: attn.Rows = .{ .rows = @intCast(tn), .heads = t.local.q, .kv_heads = t.local.kv, .pos = m.s.pos, .seg_of = m.s.seg_of, .segs = m.s.segs[1], .tiles = m.s.tiles, .n_tiles = tr.n_tiles, .last_pos = tr.last_pos, .streams = 1, .off = tr.globalOff(m), .prompt = true, .pad = m.fullPad() };
+         try attn.prepQOnly(&k.attn, s, tail_rows, l, prep_cfg, o.q, o.rel, .{ a.q_scale, a.rel_scale }, m.s.qp, m.s.relp, cache);
+         const stride = attn.slotsFor(l, m.context);
+-        try attn.attendRel(&k.attn, s, tail_rows, l, stride, m.s.entries, m.s.qp, cache, m.s.relp, a.rel_proj, m.s.tab, m.s.part_o, m.s.part_ml, o.sink, o.gate, m.s.att);
++        try attendGlobal(m, k, s, tail_rows, l, stride, cache, a.rel_proj, o.sink, o.gate, r.prompt_slot, r.prompt_p0 + tail0);
+         try proj(m, k, s, a.wo, m.s.att, m.s.o, tn);
+         try conv(m, k, s, &tr, v, .attn, .{ .x = m.s.o, .state = 0, .w = L.attn_conv, .base = hin + tail0 * h * 2, .resid = m.s.h32, .x_bf16 = 1, .c = @intCast(h), .rows = 0, .mode = 1 });
+         var mix_m: ops.MixArgs = .{ .partial = m.s.h32, .query = L.mlp_query, .out = m.s.xm, .n_blocks = @intCast(spec.blocks_in), .partial_bf16 = 0, .nq = 1, .rows = @intCast(tn), .c = @intCast(h), .eps = t.eps };
+@@ -588,9 +644,10 @@ fn visitOne(m: *Model, k: *const Kernels, s: cuda.Stream, r: *const Rows, v: u32
+         } else try k.dense.rowsScaled(s, x, h, w, m.w.ones, m.s.dyn[side], taps, n, taps, h);
+     };
+     // q, rel and the caches' new K and V rows, the bias table, then attention through the sink and the output gate
+-    const l = if (global) m.full else m.sliding;
+-    const rows: attn.Rows = .{ .rows = @intCast(n), .heads = t.local.q, .kv_heads = t.local.kv, .pos = m.s.pos, .seg_of = m.s.seg_of, .segs = m.s.segs[@intFromBool(global)], .tiles = m.s.tiles, .n_tiles = r.n_tiles, .last_pos = r.last_pos, .streams = @intCast(r.streams), .off = if (global) r.globalOff(m) else null, .prompt = r.prompt };
+-    const cache: attn.Cache = .{ .k = m.kv[0][v], .v = m.kv[1][v], .ks = m.kvs[0][v], .vs = m.kvs[1][v] };
++    const l = if (global) m.full else m.slideLayer(r.prompt);
++    const rows: attn.Rows = .{ .rows = @intCast(n), .heads = t.local.q, .kv_heads = t.local.kv, .pos = m.s.pos, .seg_of = m.s.seg_of, .segs = m.s.segs[@intFromBool(global)], .tiles = m.s.tiles, .n_tiles = r.n_tiles, .last_pos = r.last_pos, .streams = @intCast(r.streams), .off = if (global) r.globalOff(m) else null, .prompt = r.prompt, .pad = if (global) m.fullPad() else 0 };
++    const cc = if (global) [4]u64{ m.kv[0][v], m.kv[1][v], m.kvs[0][v], m.kvs[1][v] } else m.slideCache(r.prompt, v);
++    const cache: attn.Cache = .{ .k = cc[0], .v = cc[1], .ks = cc[2], .vs = cc[3] };
+     const prep: attn.Prep = .{ .qk_clip = t.qk_clip, .rel_clip = t.rel_clip, .floor = @floatFromInt(t.log_floor), .alpha = t.log_alpha, .eps = t.eps };
+     if (!r.prompt and decodeKvConvPrepOn()) {
+         try attn.prepConv(&k.attn, s, rows, l, prep, .{ o.q, o.k, o.v, o.rel }, .{ a.q_scale, a.rel_scale }, m.s.qp, m.s.relp, cache, .{
+@@ -612,7 +669,10 @@ fn visitOne(m: *Model, k: *const Kernels, s: cuda.Stream, r: *const Rows, v: u32
+         try attn.prep(&k.attn, s, rows, l, prep, .{ o.q, m.s.kc, m.s.vc, o.rel }, .{ a.q_scale, a.rel_scale }, m.s.qp, m.s.relp, cache);
+     }
+     const stride = attn.slotsFor(l, m.context);
+-    try attn.attendRel(&k.attn, s, rows, l, stride, m.s.entries, m.s.qp, cache, m.s.relp, a.rel_proj, m.s.tab, m.s.part_o, m.s.part_ml, o.sink, o.gate, m.s.att);
++    if (global and r.prompt and r.streams == 1)
++        try attendGlobal(m, k, s, rows, l, stride, cache, a.rel_proj, o.sink, o.gate, r.prompt_slot, r.prompt_p0)
++    else
++        try attn.attendRel(&k.attn, s, rows, l, stride, m.s.entries, m.s.qp, cache, m.s.relp, a.rel_proj, m.s.tab, m.s.part_o, m.s.part_ml, o.sink, o.gate, m.s.att);
+     try projPrompt(m, k, s, r.prompt, a.wo, m.s.att, m.s.o, n);
+     // the attention conv into the fp32 residual: a block boundary keeps only the attention output as the partial
+     try conv(m, k, s, r, v, .attn, .{ .x = m.s.o, .state = 0, .w = L.attn_conv, .base = if (spec.boundary) 0 else hin, .resid = m.s.h32, .x_bf16 = 1, .c = @intCast(h), .rows = 0, .mode = 1 });
+diff --git a/zig/src/families/inkling2/mini_weights.zig b/zig/src/families/inkling2/mini_weights.zig
+index 90bfeaf..e9b29e1 100644
+--- a/zig/src/families/inkling2/mini_weights.zig
++++ b/zig/src/families/inkling2/mini_weights.zig
+@@ -97,14 +97,39 @@ pub const Weights = struct {
+     ones: u64 = 0, // fp32 [max taps] of 1.0: dense rows' scaled form rounds the dynamic taps to bf16
+     buffers: std.ArrayList(DeviceBuffer) = .empty,
+     bytes: usize = 0,
++    /// TF_INKLING2_EMBED_HOST=1: the embedding table in mapped pinned host memory (`embed` is its device address); a
++    /// forward reads only its rows' ids over PCIe, and the card keeps the table's bytes for caches.
++    embed_host: ?cuda.HostBuffer = null,
+ 
+     pub fn deinit(w: *Weights) void {
++        if (w.embed_host) |*h| h.free();
+         for (w.buffers.items) |*b| b.free();
+         w.buffers.deinit(w.gpa);
+         w.gpa.free(w.layers);
+         w.* = undefined;
+     }
+ 
++    fn hostTable(w: *Weights, d: *const cuda.Driver, bytes: []const u8) !u64 {
++        var h = try cuda.HostBuffer.allocMapped(d, bytes.len);
++        errdefer h.free();
++        @memcpy(h.bytes[0..bytes.len], bytes);
++        const ptr = try h.device();
++        w.embed_host = h;
++        std.log.info("Inkling 2 Mini: embedding table in mapped host memory ({d} MiB, TF_INKLING2_EMBED_HOST=1)", .{bytes.len >> 20});
++        return ptr;
++    }
++
++    /// Free the buffer that starts at `ptr` (a weight nothing reads any more); false when none does.
++    pub fn freeAt(w: *Weights, ptr: u64) bool {
++        for (w.buffers.items, 0..) |*b, i| if (b.ptr == ptr) {
++            w.bytes -|= b.len;
++            b.free();
++            _ = w.buffers.swapRemove(i);
++            return true;
++        };
++        return false;
++    }
++
+     fn upload(w: *Weights, d: *const cuda.Driver, bytes: []const u8) !u64 {
+         var b = try DeviceBuffer.fromHost(d, bytes);
+         errdefer b.free();
+@@ -191,6 +216,18 @@ fn get(ck: *core.checkpoint.Checkpoint, comptime fmt: []const u8, args: anytype)
+     return ck.get(try std.fmt.bufPrint(&buf, fmt, args));
+ }
+ 
++/// TF_INKLING2_FREE_BF16=0: keep bf16 weights that an FP8 copy replaced (attention projections with
++/// TF_INKLING2_ATTN_FP8=1, DFlash2's layers with its FP8 switches); on (default): free them once the copy is made.
++pub fn freeBf16On() bool {
++    const v = std.c.getenv("TF_INKLING2_FREE_BF16") orelse return true;
++    return v[0] != '0';
++}
++
++fn embedHostOn() bool {
++    const v = std.c.getenv("TF_INKLING2_EMBED_HOST") orelse return false;
++    return v[0] == '1';
++}
++
+ fn raw(w: *Weights, d: *const cuda.Driver, ck: *core.checkpoint.Checkpoint, comptime fmt: []const u8, args: anytype) !u64 {
+     return w.upload(d, (try get(ck, fmt, args)).bytes);
+ }
+@@ -230,6 +267,16 @@ fn admit(gpa: std.mem.Allocator, ck: *core.checkpoint.Checkpoint, c: *const conf
+     return error.Inkling2WeightMap;
+ }
+ 
++/// --loops: the passes to run instead of the checkpoint's loop_config.num_passes (set by mini_native.open before load).
++pub var passes_flag: ?u32 = null;
++
++/// The pass count asked for at load: --loops, else TF_INKLING2_PASSES; null keeps the checkpoint's.
++fn passesWanted() !?u32 {
++    if (passes_flag) |n| return n;
++    const e = std.c.getenv("TF_INKLING2_PASSES") orelse return null;
++    return std.fmt.parseInt(u32, std.mem.span(e), 10) catch return error.Inkling2Passes;
++}
++
+ /// TF_INKLING2_HEAD_BF16X_CHECK=1: keep the BF16 head beside the coded one and compare them at start-up.
+ pub fn checkX() bool {
+     const v = std.c.getenv("TF_INKLING2_HEAD_BF16X_CHECK") orelse return false;
+@@ -243,11 +290,25 @@ pub fn load(gpa: std.mem.Allocator, io: std.Io, d: *const cuda.Driver, dir: []co
+     const json = try std.Io.Dir.cwd().readFileAlloc(io, path, gpa, .limited(1 << 22));
+     defer gpa.free(json);
+     var why: config.Why = .{};
+-    const c = config.parse(gpa, json, &why) catch |e| {
++    var c = config.parse(gpa, json, &why) catch |e| {
+         std.log.err("inkling2: {s}", .{why.text()});
+         return e;
+     };
+     if (c.text.loop == null) return error.Inkling2NotLooped; // Small serves on its own engine
++    if (try passesWanted()) |n| {
++        const l = &c.text.loop.?;
++        // the drafters read visits 5, 23 and 41 (mini_model tap_visits): three passes or more hold them
++        const visits = @as(u64, c.text.layers) + @as(u64, n -| 1) * (l.end - l.start);
++        if (n < 3 or visits > config.max_visits) {
++            std.log.err("inkling2: {d} loop passes asked: 3 or more, and at most {d} layer visits", .{ n, config.max_visits });
++            return error.Inkling2Passes;
++        }
++        if (n != l.passes) {
++            if (!l.varloop) std.log.warn("inkling2: {d} passes on a checkpoint trained at {d} only (loop_config.is_varloop is false): expect worse output", .{ n, l.passes });
++            std.log.info("inkling2: loop passes {d} (the checkpoint's loop_config names {d})", .{ n, l.passes });
++            l.passes = n;
++        }
++    }
+     var ck = try core.checkpoint.Checkpoint.openModel(gpa, io, dir);
+     defer core.checkpoint.cache.close(&ck);
+     var prec: [config.max_layers]plan_.Precision = undefined;
+@@ -256,7 +317,7 @@ pub fn load(gpa: std.mem.Allocator, io: std.Io, d: *const cuda.Driver, dir: []co
+     errdefer w.deinit();
+     const t = &c.text;
+     w.layers = try gpa.alloc(Layer, t.layers);
+-    w.embed = try raw(&w, d, &ck, "model.llm.embed.weight", .{});
++    w.embed = if (embedHostOn()) try w.hostTable(d, (try get(&ck, "model.llm.embed.weight", .{})).bytes) else try raw(&w, d, &ck, "model.llm.embed.weight", .{});
+     w.embed_norm = try raw(&w, d, &ck, "model.llm.embed_norm.weight", .{});
+     w.norm = try raw(&w, d, &ck, "model.llm.norm.weight", .{});
+     w.output_query = try raw(&w, d, &ck, "model.llm.attn_res.output_query", .{});
+diff --git a/zig/src/families/inkling2/ops.zig b/zig/src/families/inkling2/ops.zig
+index e1b8424..45fcaa3 100644
+--- a/zig/src/families/inkling2/ops.zig
++++ b/zig/src/families/inkling2/ops.zig
+@@ -94,6 +94,7 @@ pub const Kernels = struct {
+     vis_pack_qkv_rope: cuda.Function,
+     vis_ls_add: cuda.Function,
+     vis_splice: cuda.Function,
++    slide_copy: cuda.Function,
+ 
+     pub fn load(d: *const cuda.Driver) !Kernels {
+         if (!cuda.kernels.available) return error.BuiltWithoutKernels;
+@@ -132,6 +133,7 @@ pub const Kernels = struct {
+             .vis_pack_qkv_rope = try mod.function("tf_ink2_vis_pack_qkv_rope"),
+             .vis_ls_add = try mod.function("tf_ink2_vis_ls_add"),
+             .vis_splice = try mod.function("tf_ink2_vis_splice"),
++            .slide_copy = try mod.function("tf_ink2_slide_copy"),
+             .lazy = .{
+                 try mod.function("tf_ink2_lazy_delta"), try mod.function("tf_ink2_lazy_prep"),
+                 try mod.function("tf_ink2_lazy_low"),   try mod.function("tf_ink2_lazy_pick"),
+@@ -159,6 +161,16 @@ fn go(f: cuda.Function, s: cuda.Stream, grid: cuda.Dim3, threads: u32, a: *cuda.
+     try cuda.launch.launch(f, .{ .grid = grid, .block = .{ .x = threads } }, s, a);
+ }
+ 
++/// TF_INKLING2_PROMPT_RING's row copies (ops.cu tf_ink2_slide_copy): `n` rows from `from`, `entries` tables on the device.
++pub fn slideCopy(k: *const Kernels, s: cuda.Stream, dec: u64, pro: u64, width: u64, entries: usize, kv: usize, rd: usize, rp: usize, slot: usize, from: usize, n: usize, in: bool) !void {
++    if (n == 0 or entries == 0) return;
++    var a: cuda.Args = .{};
++    for ([_]u64{ dec, pro, width }) |v| a.add(v);
++    for ([_]usize{ kv, rd, rp, slot, from, n }) |v| a.add(int(v));
++    a.add(@as(i32, @intFromBool(in)));
++    try go(k.slide_copy, s, .{ .x = @intCast(entries), .y = @intCast(kv) }, 256, &a);
++}
++
+ /// Embedding rows of `ids` (int32 on the device) through embed_norm into bf16 [rows, c].
+ pub fn embed(k: *const Kernels, s: cuda.Stream, ids: u64, rows: usize, table: u64, norm: u64, out: u64, c: usize, eps: f32) !void {
+     var a: cuda.Args = .{};
+diff --git a/zig/src/native/cuda.zig b/zig/src/native/cuda.zig
+index 9fbf97a..aa39c0c 100644
+--- a/zig/src/native/cuda.zig
++++ b/zig/src/native/cuda.zig
+@@ -382,8 +382,16 @@ fn openWith(comptime F: type, a: Allocator, gpa: Allocator, io: std.Io, asked: a
+     errdefer gpa.destroy(h);
+     h.* = .{ .gpa = gpa, .gpu = g, .family = loaded.ctx, .release = loaded.deinit, .inner = served.backend, .served = served, .vtable = undefined, .cfg = undefined, .clock = undefined, .core = undefined, .host = undefined, .lone = if (@hasField(L, "lone")) loaded.lone else null };
+     h.readiness(F);
+-    h.kv_plan = counted.ledger; // a ledger's plan placed the cache already, beside --parallel full-window requests
+-    const kept = if (host_cache) kv_pages.kept(F, loaded, paged, o, room, held, final_host_budget, true) else if (counted.ledger) |lp| lp.kept else kv_pages.kept(F, loaded, paged, o, room, held, 0, false);
++    h.kv_plan = counted.ledger;
++    // a ledger's plan placed the cache already, beside --parallel full-window requests
++    const kept = if (counted.ledger != null and counted.ledger.?.reserved_pages)
++        counted.ledger.?.kept
++    else if (host_cache)
++        kv_pages.kept(F, loaded, paged, o, room, held, final_host_budget, true)
++    else if (counted.ledger) |lp|
++        lp.kept
++    else
++        kv_pages.kept(F, loaded, paged, o, room, held, 0, false);
+     if (h.kv_plan) |*lp| lp.kept = kept;
+     const cache = kept.copied;
+     const cache_capacity = kv_pages.capacity(F, loaded, kept, @intCast(window));
+@@ -548,6 +556,7 @@ test {
+     _ = @import("cuda_ceiling_test.zig");
+     _ = @import("cuda_vision_offer.zig");
+     _ = @import("cuda_ledger.zig");
++    _ = @import("cuda_streams.zig");
+     _ = kv_pages;
+     _ = drafted;
+     _ = cuda_disk; // its tests run under test-cuda-disk-open-host's filter
+diff --git a/zig/src/native/cuda_ledger.zig b/zig/src/native/cuda_ledger.zig
+index b19eae6..c1b5c5d 100644
+--- a/zig/src/native/cuda_ledger.zig
++++ b/zig/src/native/cuda_ledger.zig
+@@ -13,8 +13,11 @@ pub const Cost = struct {
+     context: u64, // the request bound the server enforces (prompt + reply)
+ 
+     pub fn of(c: *const Cost, prompt: u32, max_tokens: u32) u64 {
+-        const rows = @min(@as(u64, prompt) + max_tokens, c.context) + c.each.lookahead;
+-        return c.each.layout.fixed_bytes +| c.each.layout.token_bytes *| rows;
++        const layout = c.each.layout;
++        const raw = @min(@as(u64, prompt) + max_tokens, c.context) + c.each.lookahead;
++        // pages too: a verify window at the window's end writes its lookahead rows, past the context, into a page
++        const rows = if (layout.page_tokens == 0) raw else std.mem.alignForward(u64, raw, layout.page_tokens);
++        return layout.fixed_bytes +| layout.token_bytes *| rows;
+     }
+ 
+     fn call(ctx: *anyopaque, prompt: u32, max_tokens: u32) u64 {
+@@ -24,10 +27,11 @@ pub const Cost = struct {
+ };
+ 
+ /// The ledger's total (its standing streams in it), the cache beside it, a full-window request's cost, any one's.
+-pub const Plan = struct { total: u64, kept: kv_pages.Kept, one_full: u64, cost: Cost, standing: Standing = .{} };
++pub const Plan = struct { total: u64, kept: kv_pages.Kept, one_full: u64, cost: Cost, standing: Standing = .{}, reserved_pages: bool = false };
+ 
+-/// What the budget needs from load beyond the family.
+-pub const Inputs = struct { room: u64, context: i64, host_budget: u64, host_cache: bool };
++/// What the budget needs from load beyond the family. `stream_extra`: bytes a stream takes that are allocated after the
++/// plan (a drafter's per-stream caches, `Served.reserve`), so the room read at load does not hold them yet.
++pub const Inputs = struct { room: u64, context: i64, host_budget: u64, host_cache: bool, stream_extra: u64 = 0 };
+ 
+ /// Why no request fits: a full-window request's cost and the scratch it sits beside.
+ pub const Short = struct { one_full: u64, scratch: u64 };
+@@ -72,6 +76,37 @@ pub fn plan(comptime F: type, loaded: anytype, o: api.Open, in: Inputs, short: *
+     return .{ .total = total, .kept = kept, .one_full = one_full, .cost = cost, .standing = standing };
+ }
+ 
++/// Windows share a budget when the family reserves lane scratch but maps global KV on demand.
++pub fn shared(comptime F: type, loaded: anytype, o: api.Open, in: Inputs, short: *?Short) ?Plan {
++    if (comptime !@hasField(@TypeOf(loaded), "shared_pages")) return null;
++    const pages = loaded.shared_pages orelse return null;
++    // the drafter's caches for every stream are allocated once the count is known: out of the room before the budget
++    const fixed = pages.fixed_bytes *| (o.lanes -| 1) +| pages.scratch +| in.stream_extra *| o.lanes;
++    const cost: Cost = .{
++        .context = @intCast(in.context),
++        .each = .{
++            .layout = .{ .fixed_bytes = if (@hasField(@TypeOf(pages), "lease_fixed")) pages.lease_fixed else 0, .token_bytes = pages.token_bytes, .page_tokens = pages.page_tokens, .snap_bytes = 0 },
++            .lookahead = pages.lookahead,
++            .scratch = fixed,
++        },
++    };
++    const one_full = cost.of(@intCast(in.context), 0);
++    const usable = in.room -| fixed;
++    if (one_full > usable) {
++        short.* = .{ .one_full = one_full, .scratch = fixed };
++        return null;
++    }
++    // a family keeping its prompt states in its own pinned host arena: the store's budget is that arena, and the
++    // card's room after the scratch is all leases
++    const host_bytes: u64 = if (@hasField(@TypeOf(pages), "host_bytes")) pages.host_bytes else 0;
++    if (host_bytes > 0) return .{ .total = usable, .kept = .{ .snaps = 0, .copied = host_bytes, .snap_bytes = 0 }, .one_full = one_full, .cost = cost, .reserved_pages = true };
++    var kept = kv_pages.kept(F, loaded, null, o, usable, 0, in.host_budget, in.host_cache);
++    // Inkling's host-budgeted snapshots retain CUDA pages as well as copied CPU state. Reserve
++    // their entire charge separately. Both tiers share the same physical memory on GB10.
++    kept.copied = @min(kept.copied, usable - one_full);
++    return .{ .total = usable - kept.copied, .kept = kept, .one_full = one_full, .cost = cost, .reserved_pages = true };
++}
++
+ /// The lane host's hook over a plan that outlives the host (the CUDA Host keeps it).
+ pub fn info(p: ?*const Plan) ?api.Ledger {
+     const x = p orelse return null;
+@@ -103,6 +138,65 @@ test "kv ledger cost: prompt and reply rows within the context, plus the lookahe
+     try std.testing.expectEqual(c.of(4096, 0), c.of(1, 4095)); // every full-window request costs the same
+ }
+ 
++test "shared KV ledger charges physical page groups and budgets retained snapshots separately" {
++    const kib: u64 = 1 << 10;
++    const pages = .{
++        .fixed_bytes = 2 * kib,
++        .scratch = kib,
++        .token_bytes = 24,
++        .page_tokens = 256,
++        .lookahead = 7,
++    };
++    const loaded = .{ .shared_pages = @as(?@TypeOf(pages), pages) };
++    const o: api.Open = .{ .dir = "", .model_type = "inkling", .lanes = 8 };
++    const room = 72 * kib;
++    var short: ?Short = null;
++    const p = shared(Cached, loaded, o, .{ .room = room, .context = 1024, .host_budget = 6 * kib, .host_cache = true }, &short).?;
++    try std.testing.expectEqual(@as(u64, room - 15 * kib - 6 * kib), p.total);
++    try std.testing.expectEqual(@as(u64, 6 * kib), p.cost.of(246, 3));
++    try std.testing.expectEqual(@as(u64, 12 * kib), p.cost.of(246, 4));
++    // a full-window request: its 7 lookahead rows reach a fifth page, which the forward maps
++    try std.testing.expectEqual(@as(u64, 30 * kib), p.cost.of(1024, 0));
++    try std.testing.expect(p.total >= p.one_full and p.total < 2 * p.one_full);
++}
++
++test "shared KV cost: requests ending at the window's end lease the page their verify lookahead writes" {
++    // Mini at --context 262144: 8,192 positions a 2 MiB page, 128 planes (32 KiB a position), 8 verify rows
++    const page: u64 = 128 * (2 << 20);
++    const c: Cost = .{ .context = 262144, .each = .{ .layout = .{ .fixed_bytes = 0, .token_bytes = 32 << 10, .page_tokens = 8192, .snap_bytes = 0 }, .lookahead = 8, .scratch = 0 } };
++    // a verify at position 262,143 writes rows 262,143..262,150: pagesFor(262,151) = 33 pages a plane
++    try std.testing.expectEqual(33 * page, c.of(262144, 0));
++    try std.testing.expectEqual(33 * page, c.of(262000, 144));
++    try std.testing.expectEqual(33 * page, c.of(1, 1 << 30)); // past the context: capped there, lookahead kept
++    // ending 8 rows short of a page's end, the lookahead stays inside it
++    try std.testing.expectEqual(32 * page, c.of(262136, 0));
++    try std.testing.expectEqual(33 * page, c.of(262137, 0));
++    try std.testing.expectEqual(page, c.of(100, 8084));
++    try std.testing.expectEqual(2 * page, c.of(100, 8085));
++}
++
++test "shared KV ledger keeps a drafter's per-stream caches, allocated after the plan, out of the budget" {
++    const kib: u64 = 1 << 10;
++    const pages = .{ .fixed_bytes = 0, .scratch = kib, .token_bytes = 24, .page_tokens = 256, .lookahead = 7 };
++    const loaded = .{ .shared_pages = @as(?@TypeOf(pages), pages) };
++    const o: api.Open = .{ .dir = "", .model_type = "inkling", .lanes = 8 };
++    const room = 200 * kib;
++    const extra = 3 * kib; // a drafter's caches a stream
++    var short: ?Short = null;
++    const in: Inputs = .{ .room = room, .context = 1024, .host_budget = 6 * kib, .host_cache = true };
++    const bare = shared(Cached, loaded, o, in, &short).?;
++    var with = in;
++    with.stream_extra = extra;
++    const p = shared(Cached, loaded, o, with, &short).?;
++    try std.testing.expectEqual(bare.total - 8 * extra, p.total);
++    try std.testing.expectEqual(kib + 8 * extra, p.cost.each.scratch);
++    // everything the plan hands out, the scratch and the drafter's caches fit the room
++    try std.testing.expect(p.total + p.kept.copied + p.cost.each.scratch <= room);
++    // a drafter that leaves no full window is refused, not overcommitted
++    with.stream_extra = room / 8;
++    try std.testing.expectEqual(@as(?Plan, null), shared(Cached, loaded, o, with, &short));
++}
++
+ test "kv ledger plan: the prompt cache takes only what --parallel full-window requests leave" {
+     const o: api.Open = .{ .dir = "", .model_type = "f", .prompt_cache_gib = 1, .lanes = 4 };
+     var short: ?Short = null;
+diff --git a/zig/src/native/cuda_streams.zig b/zig/src/native/cuda_streams.zig
+index 303354e..ad1995e 100644
+--- a/zig/src/native/cuda_streams.zig
++++ b/zig/src/native/cuda_streams.zig
+@@ -58,6 +58,12 @@ pub fn shareSlots(share: bool, snap_bytes: u64, host_cache: bool) !?usize {
+     return if (share and snap_bytes > 0 and !host_cache) try @import("core").kv_prompts.sharing() else null;
+ }
+ 
++/// Shared KV: the streams served are the slots the family opened at load (`free_streams`, which --parallel auto or a
++/// round's cap may hold below --parallel); a stream past them would find no slot (error.NoFreeSlot).
++pub fn sharedLanes(lanes: u32, free: u32) u32 {
++    return if (free > 0) @min(lanes, free) else lanes;
++}
++
+ /// The family's streams in `b.room`; null with `problem` set when none fit or --parallel asks for more than fit.
+ pub fn count(comptime F: type, a: Allocator, loaded: anytype, o: api.Open, b: Budget, problem: *[]const u8) !?Count {
+     const free = loaded.free_streams;
+@@ -69,6 +75,19 @@ pub fn count(comptime F: type, a: Allocator, loaded: anytype, o: api.Open, b: Bu
+         const planned = kv_pages.budgetOf(F, l, wrapped.room, o, @intCast(b.window), b.host_cache, kv_pages.enginePaged(loaded), keptPpm(F, b.share), slots);
+         return .{ .streams = paged.lanes, .paged = paged, .layout = l, .slots = slots, .planned = if (slots != null) planned else null };
+     }
++    // Global KV maps pages on demand while the engine reserves each lane's fixed scratch at load.
++    if (comptime @hasField(@TypeOf(loaded), "shared_pages")) if (loaded.shared_pages != null) {
++        var short: ?ledger.Short = null;
++        var so = o;
++        so.lanes = sharedLanes(o.lanes, free);
++        // a drafter wrap's per-stream caches (b.stream_bytes past the family's) are allocated after this plan
++        const extra = b.stream_bytes -| loaded.stream_bytes;
++        const p = ledger.shared(F, loaded, so, .{ .room = b.room, .context = b.window, .host_budget = b.host_budget, .host_cache = b.host_cache, .stream_extra = extra }, &short) orelse {
++            problem.* = try std.fmt.allocPrint(a, no_stream, .{ b.window, toGib(short.?.one_full +| short.?.scratch), toGib(b.room), toGib(b.model), toGib(b.reserve), b.low });
++            return null;
++        };
++        return .{ .streams = so.lanes, .paged = null, .layout = null, .ledger = p };
++    };
+     // --parallel caps the streams; each request reserves its own bytes (a family that allocates per request)
+     if (ledger.wanted(F, loaded, b.stream_bytes)) {
+         var short: ?ledger.Short = null;
+@@ -151,6 +170,13 @@ test "TF_KV_SHARE unset or empty plans as before: no slot, and GLM's copies take
+     }
+ }
+ 
++test "shared KV serves no more streams than the slots the family opened" {
++    try std.testing.expectEqual(@as(u32, 4), sharedLanes(8, 4));
++    try std.testing.expectEqual(@as(u32, 8), sharedLanes(8, 8));
++    try std.testing.expectEqual(@as(u32, 8), sharedLanes(8, 64));
++    try std.testing.expectEqual(@as(u32, 8), sharedLanes(8, 0)); // a family that opens none at load
++}
++
+ test "CUDA cache default uses the declared request ledger windows and scratch" {
+     const GiB: u64 = 1 << 30;
+     var counted: Count = .{ .streams = 8, .paged = null, .layout = null };
+diff --git a/zig/src/server/chat.zig b/zig/src/server/chat.zig
+index 0629109..92b0f46 100644
+--- a/zig/src/server/chat.zig
++++ b/zig/src/server/chat.zig
+@@ -15,6 +15,7 @@ const ids = @import("ids.zig");
+ const clock = @import("clock.zig");
+ const wait = @import("wait_reason.zig");
+ const refusals = @import("refusals.zig");
++const repeat_guard = @import("repeat_guard.zig");
+ const server_mod = @import("server.zig");
+ const Server = server_mod.Server;
+ const Mailbox = @import("mailbox.zig").Mailbox;
+@@ -161,8 +162,9 @@ pub const Prepared = struct {
+ };
+ 
+ /// Render ``input`` and run every check that can refuse it, before anything reaches the client or the engine.
+-pub fn prepare(srv: *Server, cx: *Cx, input: Input, gone: anytype) Failure!Prepared {
++pub fn prepare(srv: *Server, cx: *Cx, input_in: Input, gone: anytype) Failure!Prepared {
+     const a = cx.a;
++    var input = input_in;
+     const io = srv.io;
+     const received = nowNs(io);
+     const f = input.fields;
+@@ -184,6 +186,16 @@ pub fn prepare(srv: *Server, cx: *Cx, input: Input, gone: anytype) Failure!Prepa
+     cx.named_effort = if (input.prompt == null) fields_mod.namedEffort(asked, srv.effort_levels) else null; // a raw prompt has no template
+     cx.clear_thinking = fields_mod.flag(f, "clear_thinking");
+     cx.template_fields = f;
++    // the repeat guard: the same tool step over and over gets a note on its last result, and its reply a small budget
++    var repeated: u32 = 0;
++    if (!background and input.prompt == null and srv.text.vtable.format == .inkling) {
++        const min = repeat_guard.setting("TF_INKLING2_REPEAT_GUARD", 3);
++        if (min > 0) if (try repeat_guard.check(a, input.messages, min)) |hit| {
++            input.messages = hit.messages;
++            repeated = repeat_guard.setting("TF_INKLING2_REPEAT_GUARD_BUDGET", 1024);
++            log.line("repeat guard: the last {d} tool step(s) repeated {d} times; note added, thinking budget {d}", .{ hit.period, hit.repeats, repeated });
++        };
++    }
+     const rendered = try prompt_mod.prepare(srv, cx, input, thinking, effort);
+     if (gone.check()) return error.Cancelled;
+     if (rendered.ids.len == 0) return cx.refuse("rendered prompt is empty");
+@@ -230,7 +242,8 @@ pub fn prepare(srv: *Server, cx: *Cx, input: Input, gone: anytype) Failure!Prepa
+     errdefer srv.release(false, request);
+     if (reasoning) {
+         const budget_field = f.get("thinking_budget");
+-        const budget: i64 = if (budget_field != null and budget_field.?.truthy()) budget_field.?.int64() orelse 0 else srv.config.thinking_budget;
++        var budget: i64 = if (budget_field != null and budget_field.?.truthy()) budget_field.?.int64() orelse 0 else srv.config.thinking_budget;
++        if (repeated > 0 and srv.info.capability(.thinking_budget)) budget = if (budget > 0) @min(budget, @as(i64, repeated)) else repeated;
+         if (budget > 0 and !srv.info.capability(.thinking_budget))
+             return cx.refuse("thinking_budget is not supported by this native engine");
+         if (srv.think_close.len > 0) request.loop_guard = srv.config.loop_guard;
+@@ -239,6 +252,12 @@ pub fn prepare(srv: *Server, cx: *Cx, input: Input, gone: anytype) Failure!Prepa
+             if (budget > 0) request.think_budget = @intCast(@min(budget, std.math.maxInt(u32)));
+             request.think_close = srv.think_close;
+             request.think_end = srv.think_close_end;
++            request.think_start = srv.think_start;
++            if (budget >= 512 and srv.think_warn.len > 0 and srv.think_warn_pct > 0 and srv.think_warn_pct < 100) {
++                request.think_warn = srv.think_warn;
++                const b: u64 = @intCast(@min(budget, std.math.maxInt(u32)));
++                request.think_warn_at = @intCast(b * srv.think_warn_pct / 100);
++            }
+         }
+         @import("tool_think.zig").apply(&request, srv.config.tool_think_close and srv.info.capability(.thinking_budget) and (fields_mod.flag(f, "tool_call_required") orelse false), srv.think_close, srv.think_close_end);
+         // The answer quota is separate only on engines that enforce it.
+diff --git a/zig/src/server/repeat_guard.zig b/zig/src/server/repeat_guard.zig
+new file mode 100644
+index 0000000..f047945
+--- /dev/null
++++ b/zig/src/server/repeat_guard.zig
+@@ -0,0 +1,94 @@
++//! The repeat guard: an agent conversation whose last steps are the same tool call(s) with the same result(s), `min`
++//! times over, gets a note on its last tool result; the caller gives that reply a small thinking budget. A model that
++//! has seen the same step many times in its own history copies it again without thinking; the note breaks the copy.
++//! TF_INKLING2_REPEAT_GUARD: repeats that trigger it (default 3; 0: off). TF_INKLING2_REPEAT_GUARD_BUDGET: the reply's budget (default 1024).
++const std = @import("std");
++const json = @import("json");
++const Value = json.Value;
++const Allocator = std.mem.Allocator;
++
++pub const Hit = struct { messages: Value, repeats: usize, period: usize };
++
++pub fn setting(name: [*:0]const u8, default: u32) u32 {
++    const v = std.c.getenv(name) orelse return default;
++    return std.fmt.parseInt(u32, std.mem.span(v), 10) catch default;
++}
++
++const Step = struct { call: Value, from: usize, to: usize }; // messages[from] calls; messages[from + 1 .. to] are its results
++
++fn isRole(m: Value, role: []const u8) bool {
++    const r = m.strField("role") orelse return false;
++    return std.mem.eql(u8, r, role);
++}
++
++fn sameCalls(x: Value, y: Value) bool {
++    const a = (x.get("tool_calls") orelse return false).items() orelse return false;
++    const b = (y.get("tool_calls") orelse return false).items() orelse return false;
++    if (a.len != b.len or a.len == 0) return false;
++    for (a, b) |p, q| {
++        const f = p.get("function") orelse return false;
++        const g = q.get("function") orelse return false;
++        if (!json.equal(f.get("name") orelse .null, g.get("name") orelse .null)) return false;
++        if (!json.equal(f.get("arguments") orelse .null, g.get("arguments") orelse .null)) return false;
++    }
++    return true;
++}
++
++fn sameStep(msgs: []const Value, x: Step, y: Step) bool {
++    if (x.to - x.from != y.to - y.from or !sameCalls(x.call, y.call)) return false;
++    for (msgs[x.from + 1 .. x.to], msgs[y.from + 1 .. y.to]) |p, q|
++        if (!json.equal(p.get("content") orelse .null, q.get("content") orelse .null)) return false;
++    return true;
++}
++
++/// The conversation with the note on its last tool result, when its last steps repeat `min` times; else null.
++pub fn check(a: Allocator, messages: Value, min: u32) Allocator.Error!?Hit {
++    const msgs = messages.items() orelse return null;
++    if (min < 2 or msgs.len < 2 * min or !isRole(msgs[msgs.len - 1], "tool")) return null;
++    // the trailing steps, newest first, as far back as the conversation is tool steps (bounded: the guard reads the tail)
++    var steps: [96]Step = undefined;
++    var n: usize = 0;
++    var end = msgs.len;
++    while (n < steps.len and end > 0) {
++        var at = end;
++        while (at > 0 and isRole(msgs[at - 1], "tool")) at -= 1;
++        if (at == end or at == 0 or !isRole(msgs[at - 1], "assistant") or msgs[at - 1].get("tool_calls") == null) break;
++        steps[n] = .{ .call = msgs[at - 1], .from = at - 1, .to = end };
++        n += 1;
++        end = at - 1;
++    }
++    var period: usize = 1;
++    while (period <= 3) : (period += 1) {
++        if (n < period * min) continue;
++        var same: usize = period; // steps, newest first, that equal the step one period before them
++        while (same < n and sameStep(msgs, steps[same], steps[same - period])) same += 1;
++        const repeats = same / period;
++        if (repeats < min) continue;
++        const last = msgs[msgs.len - 1];
++        const note = if (period == 1)
++            try std.fmt.allocPrint(a, "[server note] This exact tool call has now been made {d} times in a row and returned the same result every time. Making it again will not change anything. Take a different action, or say what is blocking you.", .{repeats})
++        else
++            try std.fmt.allocPrint(a, "[server note] The same sequence of {d} tool calls has now been repeated {d} times with the same results every time. Repeating it again will not change anything. Take a different action, or say what is blocking you.", .{ period, repeats });
++        const content = last.get("content") orelse Value.null;
++        const noted: Value = switch (content) {
++            .string => |s| .{ .string = try std.mem.concat(a, u8, &.{ s, "\n\n", note }) },
++            .array => |parts| blk: {
++                const part = try json.newObject(a);
++                try part.put(a, "type", .{ .string = "text" });
++                try part.put(a, "text", .{ .string = note });
++                const out = try a.alloc(Value, parts.len + 1);
++                @memcpy(out[0..parts.len], parts);
++                out[parts.len] = .{ .object = part };
++                break :blk .{ .array = out };
++            },
++            else => .{ .string = note },
++        };
++        if (last != .object) return null;
++        const copy = try json.copyObject(a, last.object);
++        try copy.put(a, "content", noted);
++        const out = try a.dupe(Value, msgs);
++        out[out.len - 1] = .{ .object = copy };
++        return .{ .messages = .{ .array = out }, .repeats = repeats, .period = period };
++    }
++    return null;
++}
+diff --git a/zig/src/server/server.zig b/zig/src/server/server.zig
+index 7524d74..7743270 100644
+--- a/zig/src/server/server.zig
++++ b/zig/src/server/server.zig
+@@ -131,6 +131,13 @@ pub fn nameStructure(format: ?[]const u8, request: *api.Request) void {
+     if (request.structure) |*st| st.field = name;
+ }
+ 
++/// An environment text setting: unset keeps `default`; "0" or empty turns it off; a literal \n in a set value is a newline left as written.
++fn envText(name: [*:0]const u8, default: []const u8) []const u8 {
++    const v = std.c.getenv(name) orelse return default;
++    const t = std.mem.span(v);
++    return if (t.len == 0 or std.mem.eql(u8, t, "0")) "" else t;
++}
++
+ pub const Server = struct {
+     gpa: Allocator,
+     io: std.Io,
+@@ -155,6 +162,9 @@ pub const Server = struct {
+     eos: []const u32 = &.{},
+     think_close: []const u32 = &.{},
+     think_close_end: ?u32 = null,
++    think_start: ?u32 = null, // Inkling 2: the token that opens a thinking block inside the reply
++    think_warn: []const u32 = &.{}, // Inkling 2: the wrap-up note a budget writes inside the block before its close
++    think_warn_pct: u32 = 50, // where in the budget the note falls
+     metrics: metrics.Metrics,
+     /// Scheduler load the engine publishes as it works, and this server's identity and activity (load_ledger.zig).
+     load: api.load_ledger.Ledger,
+@@ -255,6 +265,20 @@ pub const Server = struct {
+             srv.think_close = try std.mem.concat(a, u32, &.{ lead, &.{end}, trail });
+             srv.think_close_end = end;
+         }
++        // Inkling 2's blocks: a thinking block opens with <|content_thinking|> inside the reply and ends, like every
++        // block, with <|end_message|>; a budget or the loop guard writes that end and the model heads its next block
++        if (text.vtable.format == .inkling and srv.think_close.len == 0) if (text.tokenId("<|end_message|>")) |end| if (text.tokenId("<|content_thinking|>")) |open| {
++            // a budget's close in the model's own voice: a note at think_warn_pct of the budget (TF_INKLING2_THINK_WARN),
++            // then a last line and the block's end (TF_INKLING2_THINK_WRAP); "0" or empty writes the bare end
++            const wrap = envText("TF_INKLING2_THINK_WRAP", "\n\nThat is my thinking budget. I stop deliberating here, commit to the approach above, and now give my response directly and completely: the final answer or the next tool call, with no second-guessing.\n");
++            const warn = envText("TF_INKLING2_THINK_WARN", "\n\n(Note to self: most of my thinking budget is used. No new alternatives and no re-checking from here: I pick the simplest correct approach now and finish the plan in a few lines.)\n\n");
++            srv.think_close = try std.mem.concat(a, u32, &.{ if (wrap.len > 0) try text.encode(a, wrap, false) else &.{}, &.{end} });
++            srv.think_close_end = end;
++            srv.think_start = open;
++            if (warn.len > 0) srv.think_warn = try text.encode(a, warn, false);
++            if (std.c.getenv("TF_INKLING2_THINK_WARN_PCT")) |v| srv.think_warn_pct = std.fmt.parseInt(u32, std.mem.span(v), 10) catch 50;
++            log.line("Inkling 2 thinking budget: wrap-up note of {d} tokens at {d}% of the budget, close of {d} tokens", .{ srv.think_warn.len, srv.think_warn_pct, srv.think_close.len });
++        };
+         srv.info.thinking_applicable = srv.close_id != null;
+         srv.info.thinking_switch = try @import("prompt.zig").thinkingSwitch(srv);
+         if (srv.info.prefill_step > 0) {

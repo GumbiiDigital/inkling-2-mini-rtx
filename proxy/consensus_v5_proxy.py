@@ -245,8 +245,104 @@ def _code_compiles(text: str) -> bool:
         return False
 
 
+_CTX_MAX_REPLY_RE = re.compile(r"request at most (\d+) reply tokens", re.I)
+
+
+def _canon_obj(x):
+    if isinstance(x, dict):
+        return {k: _canon_obj(x[k]) for k in sorted(x.keys())}
+    if isinstance(x, list):
+        return [_canon_obj(v) for v in x]
+    return x
+
+
+def _canonicalize_request(body):
+    """Stabilize KV-prefix-sensitive fields (tools order/schema + historical tool_call args) without altering semantics."""
+    if not isinstance(body, dict):
+        return body, False
+    changed = False
+    tools = body.get("tools")
+    if isinstance(tools, list) and tools:
+        canon_tools = [_canon_obj(t) for t in tools]
+        canon_tools.sort(key=lambda t: str((t.get("function") or {}).get("name") if isinstance(t, dict) else ""))
+        if canon_tools != tools:
+            body = dict(body)
+            body["tools"] = canon_tools
+            changed = True
+    msgs = body.get("messages")
+    if isinstance(msgs, list) and msgs:
+        new_msgs = None
+        for i, m in enumerate(msgs):
+            if not isinstance(m, dict) or m.get("role") != "assistant":
+                continue
+            tcs = m.get("tool_calls")
+            if not isinstance(tcs, list) or not tcs:
+                continue
+            new_tcs = None
+            for j, tc in enumerate(tcs):
+                if not isinstance(tc, dict):
+                    continue
+                fn = tc.get("function")
+                if not isinstance(fn, dict):
+                    continue
+                args = fn.get("arguments")
+                if isinstance(args, str):
+                    try:
+                        parsed = json.loads(args)
+                        if isinstance(parsed, dict):
+                            canon_args = json.dumps(parsed, sort_keys=True, ensure_ascii=False, separators=(",", ":"))
+                            if canon_args != args:
+                                if new_tcs is None:
+                                    new_tcs = list(tcs)
+                                ntc = dict(tc)
+                                nfn = dict(fn)
+                                nfn["arguments"] = canon_args
+                                ntc["function"] = nfn
+                                new_tcs[j] = ntc
+                    except Exception:
+                        pass
+            if new_tcs is not None:
+                if new_msgs is None:
+                    new_msgs = list(msgs)
+                nm = dict(m)
+                nm["tool_calls"] = new_tcs
+                new_msgs[i] = nm
+        if new_msgs is not None:
+            if not changed:
+                body = dict(body)
+            body["messages"] = new_msgs
+            changed = True
+    return body, changed
+
+
+def _clamp_reply_tokens_from_400(body, raw_text):
+    """If upstream returned HTTP 400 because prompt+max_tokens > context_window, clamp reply tokens to available room."""
+    if not isinstance(body, dict):
+        return None
+    m = _CTX_MAX_REPLY_RE.search(raw_text or "")
+    if not m:
+        return None
+    avail = int(m.group(1))
+    if avail < 64:
+        return None
+    cur_mt = int(body.get("max_tokens") or body.get("max_completion_tokens") or 0)
+    if cur_mt > 0 and cur_mt <= avail:
+        return None
+    clamped = dict(body)
+    if "max_completion_tokens" in clamped:
+        clamped["max_completion_tokens"] = avail
+    if "max_tokens" in clamped or "max_completion_tokens" not in clamped:
+        clamped["max_tokens"] = avail
+    if "thinking_budget" in clamped and int(clamped["thinking_budget"] or 0) >= avail:
+        clamped["thinking_budget"] = max(0, avail - 512)
+    if "answer_max" in clamped and int(clamped["answer_max"] or 0) > avail:
+        clamped["answer_max"] = avail
+    log(f"context-clamp: clamped max_tokens {cur_mt or 'default'} -> {avail} to fit context window")
+    return clamped
+
+
 def upstream(path, body, auth, timeout=3600):
-    data = json.dumps(body).encode() if body is not None else None
+    data = json.dumps(body, ensure_ascii=False).encode() if body is not None else None
     hdrs = {"Authorization": auth or ""}
     if data is not None:
         hdrs["Content-Type"] = "application/json"
@@ -256,6 +352,18 @@ def upstream(path, body, auth, timeout=3600):
             return r.status, json.load(r)
     except urllib.error.HTTPError as e:
         raw = e.read()
+        if e.code == 400 and body is not None:
+            clamped = _clamp_reply_tokens_from_400(body, raw.decode(errors="replace"))
+            if clamped is not None:
+                req2 = urllib.request.Request(UP + path, json.dumps(clamped, ensure_ascii=False).encode(), hdrs)
+                try:
+                    with urllib.request.urlopen(req2, timeout=timeout) as r2:
+                        return r2.status, json.load(r2)
+                except urllib.error.HTTPError as e2:
+                    raw = e2.read()
+                    e = e2
+                except Exception as e2:
+                    return 502, {"error": {"message": f"consensus proxy: upstream retry failed: {e2}"}}
         try:
             return e.code, json.loads(raw)
         except Exception:
@@ -508,6 +616,7 @@ def _pick_freeform_arbiter(spec, cands, auth, base_model, usage, note):
         u = j.get("usage") or {}
         usage["prompt_tokens"] += u.get("prompt_tokens") or 0
         usage["completion_tokens"] += u.get("completion_tokens") or 0
+        usage["cached_tokens"] = usage.get("cached_tokens", 0) + int((u.get("prompt_tokens_details") or {}).get("cached_tokens") or 0)
         txt = ((j.get("choices") or [{}])[0].get("message") or {}).get("content") or ""
         m = re.findall(r"(?i)CHOICE\s*[:：]\s*\*?\*?(?:CANDIDATE\s*)?(\d+)\b", txt)
         if m:
@@ -519,31 +628,44 @@ def _pick_freeform_arbiter(spec, cands, auth, base_model, usage, note):
     return best_i, "arbiter_fallback"
 
 
-def _self_audit_freeform(spec, first, auth, base_model, usage, note):
+def _self_audit_freeform(orig_messages, first, auth, base_model, usage, note):
     orig = first["content"] or ""
     had_fence = bool(_CODE_FENCE_RE.search(orig))
+    prefix_msgs = list(first.get("audit_prefix_msgs") or orig_messages or [])
+    asst_msg = {"role": "assistant", "content": orig}
+    if first.get("reasoning"):
+        asst_msg["reasoning_content"] = first["reasoning"]
+    audit_msgs = prefix_msgs + [
+        asst_msg,
+        {
+            "role": "user",
+            "content": (
+                _SELF_AUDIT_SYS
+                + "\n\nInspect your draft answer above against the user's request. "
+                "Reply ONLY `VERIFIED_OK` unless you found an indisputable concrete bug."
+            ),
+        },
+    ]
     req = {
         "model": base_model,
-        "messages": [
-            {"role": "system", "content": _SELF_AUDIT_SYS},
-            {
-                "role": "user",
-                "content": f"USER REQUEST\n{spec[:24000]}\n\nDRAFT ANSWER\n{orig[:16000]}\n\nReply ONLY `VERIFIED_OK` unless you found an indisputable concrete bug.",
-            },
-        ],
+        "messages": audit_msgs,
         "reasoning_effort": "high",
         "thinking_budget": 4000,
         "answer_max": 2048,
         "max_tokens": 6200,
         "stream": False,
     }
-    note("running conservative free-form self-audit")
+    if first.get("used_py_tools"):
+        req["tools"] = _PY_TOOLS
+        req["tool_choice"] = "none"
+    note("running conservative continuation self-audit")
     code, j = upstream("/v1/chat/completions", req, auth)
     if code != 200:
         return orig, False
     u = j.get("usage") or {}
     usage["prompt_tokens"] += u.get("prompt_tokens") or 0
     usage["completion_tokens"] += u.get("completion_tokens") or 0
+    usage["cached_tokens"] = usage.get("cached_tokens", 0) + int((u.get("prompt_tokens_details") or {}).get("cached_tokens") or 0)
     txt = (((j.get("choices") or [{}])[0].get("message") or {}).get("content") or "").strip()
     if not txt:
         return orig, False
@@ -649,6 +771,7 @@ def tool_consensus(body, base_model, auth, note):
         u = j.get("usage") or {}
         ptok = u.get("prompt_tokens") or 0
         ctok = u.get("completion_tokens") or 0
+        cached_tok = int((u.get("prompt_tokens_details") or {}).get("cached_tokens") or 0)
         rtok = (u.get("completion_tokens_details") or {}).get("reasoning_tokens") or ctok
         lp_vals = _extract_deepconf_vals(ch)
         r_mean, r_tail512, r_bot10 = _summarize_deepconf(lp_vals)
@@ -676,6 +799,7 @@ def tool_consensus(body, base_model, auth, note):
             "j": j,
             "ptok": ptok,
             "ctok": ctok,
+            "cached_tokens": cached_tok,
             "rtok": rtok,
             "fin": fin,
             "tc_valid": tc_valid,
@@ -774,13 +898,15 @@ def tool_consensus(body, base_model, auth, note):
         "prompt_tokens": sum(c["ptok"] for c in cands),
         "completion_tokens": sum(c["ctok"] for c in cands),
         "total_tokens": sum(c["ptok"] + c["ctok"] for c in cands),
+        "prompt_tokens_details": {"cached_tokens": sum(c["cached_tokens"] for c in cands)},
         "completion_tokens_details": {"reasoning_tokens": sum(c["rtok"] for c in cands)},
     }
     out["consensus_meta"] = {
-        "version": "v5.3-tool",
+        "version": "v5.4-tool",
         "mode": mode,
         "n_samples": len(cands),
         "agreement": f"{win_cnt}/{len(cands)}",
+        "cached_tokens": [c["cached_tokens"] for c in cands],
         "rtoks": [c["rtok"] for c in cands],
         "r_mean": [c["r_mean"] for c in cands],
         "weights": [c["weight"] for c in cands],
@@ -788,6 +914,7 @@ def tool_consensus(body, base_model, auth, note):
     }
     log(
         f"tool_consensus: mode={mode} agree={win_cnt}/{len(cands)} n={len(cands)} "
+        f"ptok={[c['ptok'] for c in cands]} cached={[c['cached_tokens'] for c in cands]} "
         f"rtoks={[c['rtok'] for c in cands]} rm={[c['r_mean'] for c in cands]} "
         f"tc={[int(c['tc_valid']) for c in cands]} {round(time.time() - t0, 1)}s"
     )
@@ -823,6 +950,7 @@ def consensus(body, auth, note):
         max_turns = CONSENSUS_PY_MAX_TURNS if use_py else 1
         tot_ptok = 0
         tot_ctok = 0
+        tot_cached = 0
         tot_rtok = 0
         n_tools = 0
         n_tools_ok = 0
@@ -851,11 +979,10 @@ def consensus(body, auth, note):
                 r["thinking_budget"] = turn_sb
                 if "answer_max" not in r:
                     r["answer_max"] = CONSENSUS_ANSWER_MAX
-            if use_py and turn < max_turns:
+            if use_py:
                 r["tools"] = _PY_TOOLS
-            else:
-                r.pop("tools", None)
-                if use_py and turn == max_turns:
+                if turn == max_turns:
+                    r["tool_choice"] = "none"
                     hit_turn_cap = True
                     msgs.append({
                         "role": "user",
@@ -866,6 +993,8 @@ def consensus(body, auth, note):
                         ),
                     })
                     r["messages"] = msgs
+            else:
+                r.pop("tools", None)
 
             r["logprobs"] = True
             code, j = upstream("/v1/chat/completions", r, auth)
@@ -877,11 +1006,12 @@ def consensus(body, auth, note):
                 return {
                     "ok": False, "code": code, "j": j, "content": "", "reasoning": "",
                     "tok": 999999, "rtok": 0, "atok": 0, "fin": None, "key": None,
-                    "ptok": tot_ptok, "ctok": tot_ctok, "budget": sb, "natural": False,
+                    "ptok": tot_ptok, "ctok": tot_ctok, "cached_tokens": tot_cached, "budget": sb, "natural": False,
                     "panic": False, "hit_turn_cap": hit_turn_cap, "p_ans": None,
                     "r_mean": None, "r_tail512": None, "r_bot10": None, "uncertain": False,
                     "n_tools": n_tools, "n_tools_ok": n_tools_ok, "py_verified": False,
                     "weight": 0.0, "escape": is_escape, "turns": turn,
+                    "audit_prefix_msgs": msgs, "used_py_tools": bool(use_py),
                 }
 
             ch = (j.get("choices") or [{}])[0]
@@ -889,12 +1019,14 @@ def consensus(body, auth, note):
             u = j.get("usage") or {}
             t_ptok = u.get("prompt_tokens") or 0
             t_ctok = u.get("completion_tokens") or 0
+            t_cached = int((u.get("prompt_tokens_details") or {}).get("cached_tokens") or 0)
             t_rtok = (u.get("completion_tokens_details") or {}).get("reasoning_tokens") or u.get("reasoning_tokens") or 0
             if turn == 1:
                 tot_ptok = t_ptok
             else:
                 tot_ptok += t_ptok
             tot_ctok += t_ctok
+            tot_cached += t_cached
             tot_rtok += t_rtok
             last_turn_ctok = t_ctok
             last_turn_rtok = t_rtok
@@ -910,6 +1042,8 @@ def consensus(body, auth, note):
                 asst_msg = {"role": "assistant", "tool_calls": tcs}
                 if last_cont:
                     asst_msg["content"] = last_cont
+                if last_reas:
+                    asst_msg["reasoning_content"] = last_reas
                 msgs.append(asst_msg)
                 for idx, tc in enumerate(tcs):
                     n_tools += 1
@@ -955,13 +1089,15 @@ def consensus(body, auth, note):
             "ok": True, "code": 200, "j": last_j, "content": last_cont, "reasoning": last_reas,
             "tok": tok, "rtok": tot_rtok, "atok": atok, "fin": last_fin,
             "key": _extract_vote_key(last_cont), "ptok": tot_ptok, "ctok": tot_ctok,
+            "cached_tokens": tot_cached,
             "budget": sb, "natural": natural, "panic": panic, "hit_turn_cap": hit_turn_cap,
             "p_ans": p_ans, "r_mean": r_mean, "r_tail512": r_tail512, "r_bot10": r_bot10,
             "uncertain": uncertain, "n_tools": n_tools, "n_tools_ok": n_tools_ok,
             "py_verified": py_verified, "weight": 0.0, "escape": is_escape, "turns": turn,
+            "audit_prefix_msgs": msgs, "used_py_tools": bool(use_py),
         }
 
-    usage = {"prompt_tokens": 0, "completion_tokens": 0}
+    usage = {"prompt_tokens": 0, "completion_tokens": 0, "cached_tokens": 0}
     cands = []
 
     def _fanout(budgets, max_tokens_override=None, is_escape=False, use_py=False):
@@ -976,6 +1112,7 @@ def consensus(body, auth, note):
                 if c["ok"]:
                     usage["prompt_tokens"] += c["ptok"]
                     usage["completion_tokens"] += c["ctok"]
+                    usage["cached_tokens"] += c.get("cached_tokens", 0)
                     cands.append(c)
         return out_list
 
@@ -1014,8 +1151,7 @@ def consensus(body, auth, note):
         )
         eff_rtok = best_ff["rtok"] if best_ff["rtok"] > 0 else best_ff["tok"]
         if (not best_ff["py_verified"]) and CONSENSUS_SELF_AUDIT_RTOK > 0 and eff_rtok >= CONSENSUS_SELF_AUDIT_RTOK:
-            spec = text_of(body.get("messages") or [])
-            audited_txt, changed = _self_audit_freeform(spec, best_ff, auth, base_model, usage, note)
+            audited_txt, changed = _self_audit_freeform(body.get("messages") or [], best_ff, auth, base_model, usage, note)
             if changed and _code_compiles(audited_txt):
                 best_ff = dict(best_ff)
                 best_ff["j"] = json.loads(json.dumps(best_ff["j"]))
@@ -1119,9 +1255,13 @@ def consensus(body, auth, note):
         prompt_tokens=usage["prompt_tokens"],
         completion_tokens=usage["completion_tokens"],
         total_tokens=usage["prompt_tokens"] + usage["completion_tokens"],
+        prompt_tokens_details=dict(
+            (out.get("usage") or {}).get("prompt_tokens_details") or {},
+            cached_tokens=usage["cached_tokens"],
+        ),
     )
     out["consensus"] = {
-        "version": "5.0",
+        "version": "5.4",
         "n": len(cands),
         "mode": mode,
         "agreement": agreement,
@@ -1163,27 +1303,48 @@ class H(http.server.BaseHTTPRequestHandler):
         self.wfile.write(raw)
         self.close_connection = True
 
-    def passthrough(self, data):
+    def passthrough(self, data, parsed_body=None):
         hdrs = {}
         for k in ("Authorization", "Content-Type", "Accept"):
             if self.headers.get(k):
                 hdrs[k] = self.headers.get(k)
         req = urllib.request.Request(UP + self.path, data, hdrs, method=self.command)
+        err_raw = None
         try:
             r = urllib.request.urlopen(req, timeout=3600)
         except urllib.error.HTTPError as e:
-            raw = e.read()
-            self.send_response(e.code)
-            self.send_header("Content-Type", e.headers.get("Content-Type") or "application/json")
-            self.send_header("Content-Length", str(len(raw)))
-            self.send_header("Connection", "close")
-            self.end_headers()
-            self.wfile.write(raw)
-            self.close_connection = True
-            return
+            r = e
+            err_raw = e.read()
+            if e.code == 400 and parsed_body is not None:
+                clamped = _clamp_reply_tokens_from_400(parsed_body, err_raw.decode(errors="replace"))
+                if clamped is not None:
+                    err_raw = None
+                    req2 = urllib.request.Request(
+                        UP + self.path,
+                        json.dumps(clamped, ensure_ascii=False).encode(),
+                        hdrs,
+                        method=self.command,
+                    )
+                    try:
+                        r = urllib.request.urlopen(req2, timeout=3600)
+                    except urllib.error.HTTPError as e2:
+                        r = e2
+                        err_raw = e2.read()
+                    except Exception as e2:
+                        return self.send_json(502, {"error": {"message": f"consensus proxy: upstream retry failed: {e2}"}})
         except Exception as e:
             return self.send_json(502, {"error": {"message": f"consensus proxy: {e}"}})
-        self.send_response(r.status)
+        status_code = r.status if hasattr(r, "status") else r.code
+        self.send_response(status_code)
+        if err_raw is not None:
+            self.send_header("Content-Type", r.headers.get("Content-Type") or "application/json")
+            self.send_header("Content-Length", str(len(err_raw)))
+            self.send_header("Connection", "close")
+            self.end_headers()
+            self.wfile.write(err_raw)
+            self.wfile.flush()
+            self.close_connection = True
+            return
         for k, v in r.headers.items():
             if k.lower() not in ("transfer-encoding", "connection"):
                 self.send_header(k, v)
@@ -1232,13 +1393,15 @@ class H(http.server.BaseHTTPRequestHandler):
             body = json.loads(data) if self.path.rstrip("/") == "/v1/chat/completions" else None
         except Exception:
             body = None
-        mname = str((body or {}).get("model", ""))
-        base_model, use_cons = _resolve_model(mname) if body else ("", False)
-        if not body or not use_cons:
-            if body and base_model and base_model != mname:
-                fwd = dict(body, model=base_model)
-                data = json.dumps(fwd).encode()
+        if not body:
             return self.passthrough(data)
+        body, canon_changed = _canonicalize_request(body)
+        mname = str(body.get("model", ""))
+        base_model, use_cons = _resolve_model(mname)
+        if not use_cons:
+            fwd = dict(body, model=base_model) if (base_model and base_model != mname) else body
+            fwd_bytes = json.dumps(fwd, ensure_ascii=False).encode() if (canon_changed or fwd is not body) else data
+            return self.passthrough(fwd_bytes, parsed_body=fwd)
         auth = self.headers.get("Authorization")
         if not body.get("stream"):
             code, j = consensus(body, auth, lambda s: None)
@@ -1267,7 +1430,7 @@ class H(http.server.BaseHTTPRequestHandler):
                         }
                         if extra:
                             o.update(extra)
-                        self.wfile.write(b"data: " + json.dumps(o).encode() + b"\n\n")
+                        self.wfile.write(b"data: " + json.dumps(o, ensure_ascii=False).encode() + b"\n\n")
                     self.wfile.flush()
                 except Exception:
                     alive[0] = False
@@ -1281,13 +1444,16 @@ class H(http.server.BaseHTTPRequestHandler):
         threading.Thread(target=tick, daemon=True).start()
         emit({"role": "assistant"})
         try:
-            code, j = consensus(body, auth, lambda s: emit({"reasoning_content": f"[consensus-v5] {s}\n"}))
+            code, j = consensus(body, auth, lambda s: emit(raw=f": [consensus-v5] {s}\n\n".encode("utf-8")))
         except Exception as e:
             code, j = 500, {"error": {"message": f"consensus proxy: {e}"}}
         if code != 200:
-            emit(raw=b"data: " + json.dumps(j).encode() + b"\n\n")
+            emit(raw=b"data: " + json.dumps(j, ensure_ascii=False).encode() + b"\n\n")
         else:
             m = j["choices"][0]["message"]
+            r_txt = m.get("reasoning_content") or m.get("reasoning") or ""
+            for i in range(0, len(r_txt), 400):
+                emit({"reasoning_content": r_txt[i : i + 400]})
             c = m.get("content") or ""
             for i in range(0, len(c), 400):
                 emit({"content": c[i : i + 400]})
@@ -1303,14 +1469,17 @@ class H(http.server.BaseHTTPRequestHandler):
                             "type": tc.get("type") or "function",
                             "function": {
                                 "name": fn.get("name") or "",
-                                "arguments": fn.get("arguments") if isinstance(fn.get("arguments"), str) else json.dumps(fn.get("arguments") or {}),
+                                "arguments": fn.get("arguments") if isinstance(fn.get("arguments"), str) else json.dumps(fn.get("arguments") or {}, ensure_ascii=False),
                             },
                         }
                     )
                 emit({"tool_calls": deltas})
             emit({}, j["choices"][0].get("finish_reason") or ("tool_calls" if tcs else "stop"))
             if (body.get("stream_options") or {}).get("include_usage"):
-                emit(extra={"choices": [], "usage": j.get("usage")})
+                extra_u = {"choices": [], "usage": j.get("usage")}
+                if j.get("consensus_meta") is not None:
+                    extra_u["consensus_meta"] = j.get("consensus_meta")
+                emit(extra=extra_u)
         alive[0] = False
         emit(raw=b"data: [DONE]\n\n")
         self.close_connection = True
@@ -1318,7 +1487,7 @@ class H(http.server.BaseHTTPRequestHandler):
 
 if __name__ == "__main__":
     log(
-        f"consensus_v5_proxy (v5.3) on {BIND}:{PORT} -> {UP} "
+        f"consensus_v5_proxy (v5.4) on {BIND}:{PORT} -> {UP} "
         f"(DEFAULT_CONSENSUS={int(DEFAULT_CONSENSUS)}, TOOL_N={TOOL_CONSENSUS_N}, TOOL_RTOK={TOOL_CONSENSUS_RTOK}, "
         f"MAX_N={CONSENSUS_MAX_N}, W3=+{CONSENSUS_WAVE3_EXTRA}, PY_TURNS={CONSENSUS_PY_MAX_TURNS}, PY_BONUS={CONSENSUS_PY_BONUS}, BETA={CONSENSUS_DC_BETA})"
     )

@@ -1,0 +1,474 @@
+diff --git a/zig/src/core/lane_host_ledger.zig b/zig/src/core/lane_host_ledger.zig
+index 78cc704..5ab086c 100644
+--- a/zig/src/core/lane_host_ledger.zig
++++ b/zig/src/core/lane_host_ledger.zig
+@@ -47,10 +47,19 @@ pub fn uncount(h: *LaneHost) void {
+     if (h.kv) |*l| l.detach();
+ }
+ 
++/// Exact hard upper bound on reply tokens for KV leasing when thinking_budget + answer_max are both active.
++fn leasedMaxTokens(r: *const api.Request) u32 {
++    if (r.think_budget > 0 and r.answer_max > 0 and r.think_close.len > 0) {
++        const cap = @as(u64, r.think_budget) +| @as(u64, @intCast(r.think_close.len)) +| @as(u64, r.answer_max);
++        return @intCast(@min(@as(u64, r.max_tokens), cap));
++    }
++    return r.max_tokens;
++}
++
+ /// What `job`'s caches cost at most (the family's price for its prompt and reply).
+ fn cost(h: *const LaneHost, job: *const Job) u64 {
+     const l = h.info_.ledger.?;
+-    return l.cost(l.ctx, @intCast(job.request.prompt.len), job.request.max_tokens);
++    return l.cost(l.ctx, @intCast(job.request.prompt.len), leasedMaxTokens(job.request));
+ }
+ 
+ /// Whether `job` fits beside what admitted jobs hold now; the caller holds the lock.
+diff --git a/zig/src/families/inkling2/mini_backend.zig b/zig/src/families/inkling2/mini_backend.zig
+index d083ab1..81b3f8f 100644
+--- a/zig/src/families/inkling2/mini_backend.zig
++++ b/zig/src/families/inkling2/mini_backend.zig
+@@ -126,6 +126,7 @@ const Lane = struct {
+     chunk_rows: usize = 0,
+     chunk_gen: u64 = 0,
+     bv_rounds: u64 = 0, // block-verified rounds so far: the verify's nonce
++    first_handle: ?u64 = null, // handle returned by first/firstMasked, read by firstRow when logprobs are requested
+ };
+ 
+ /// The positions a slot holds for a served window, in whole 1,024s, with room for a full window's last verify.
+@@ -179,6 +180,9 @@ pub const Mini = struct {
+     dflash: ?*dflash.Drafter = null, // the DFlash2 drafter whose sampled drafts block verification reads
+     law: ?cuda.DeviceBuffer = null, // tf_law_rows' kept target laws, a round's rows (once a DFlash2 drafter attaches)
+     bv_stat: BvStats = .{}, // TF_INKLING2_DFLASH2_BV_STATS
++    lp_words: ?cuda.HostBuffer = null, // lazily allocated mapped host output for tf_logprob_rows (0 bytes when logprobs off)
++    lp_words_dev: u64 = 0,
++    lp_picks: ?cuda.DeviceBuffer = null, // lazily allocated device picks buffer for tf_logprob_rows
+ 
+     fn vocab(x: *const Mini) usize {
+         return x.m.c.unpadded_vocab;
+@@ -227,6 +231,8 @@ pub const Mini = struct {
+     pub fn deinit(x: *Mini) void {
+         if (x.held) |*h| h.free();
+         if (x.law) |*b| b.free();
++        if (x.lp_words) |*b| b.free();
++        if (x.lp_picks) |*b| b.free();
+         var it = x.lanes.valueIterator();
+         while (it.next()) |l| l.rows.deinit(x.gpa);
+         x.lanes.deinit(x.gpa);
+@@ -245,7 +251,7 @@ pub const Mini = struct {
+         return .{ .ptr = x, .vtable = &vtable };
+     }
+ 
+-    const vtable: be.Backend.VTable = .{ .prefill = prefill, .prefill_step = prefillStep, .first = first, .first_masked = firstMasked, .queue = queue, .read = read, .verify = verify, .keep = keep, .draft = draft, .release = release, .reports_fill = true, .prepare_features = prepareFeatures, .features = features, .prefill_features = prefillFeatures };
++    const vtable: be.Backend.VTable = .{ .prefill = prefill, .prefill_step = prefillStep, .first = first, .first_masked = firstMasked, .first_row = firstRow, .queue = queue, .read = read, .verify = verify, .keep = keep, .draft = draft, .release = release, .reports_fill = true, .prepare_features = prepareFeatures, .features = features, .prefill_features = prefillFeatures };
+ 
+     /// The round loop's facts: no draft head of its own; windows of up to verify_rows rows (a drafter's, or copies
+     /// with TF_INKLING2_COPY_DRAFTS=1), streams sharing a forward.
+@@ -479,8 +485,9 @@ pub const Mini = struct {
+     }
+ 
+     /// The window's row tokens by block verification: `picks` holds the keyed race's on entry (kept if a row's law
+-    /// did not export), the walk's tokens on return.
+-    fn blockVerify(x: *Mini, w: be.Window, l: *Lane, laws: dflash.Drafter.Laws, at: usize, picks: []u32) !void {
++    /// did not export), the walk's tokens on return. When `rows_out` is non-empty and top_logprobs == 0 at temp == 1.0,
++    /// fills exact log P(token) on host for every full-vocab candidate row at zero extra GPU launch cost.
++    fn blockVerify(x: *Mini, w: be.Window, l: *Lane, laws: dflash.Drafter.Laws, at: usize, picks: []u32, rows_out: []lanes.LogprobRow) !void {
+         const n = picks.len;
+         const g = n - 1;
+         var words: [verify_rows * bv.law_words]u32 = undefined;
+@@ -548,6 +555,28 @@ pub const Mini = struct {
+             const nr: f64 = @floatFromInt(@max(st.rows, 1));
+             std.log.info("dflash2 bv stats ({s}): windows={d} drafts/w={d:.3} kept/w={d:.3} bv_sim_kept/w={d:.3} E_bv/w={d:.3} E_chain/w={d:.3} row_match keyed={d:.4} best={d:.4}", .{ if (laws.keyed) "keyed" else "bv", st.windows, @as(f64, @floatFromInt(st.drafts)) / nw, @as(f64, @floatFromInt(st.kept)) / nw, @as(f64, @floatFromInt(st.sim_kept)) / nw, st.e_block / nw, st.e_chain / nw, st.m_keyed / nr, st.m_best / nr });
+         }
++        // Zero-cost host logprobs for full-vocab BV candidate rows at temperature == 1.0 when top_logprobs == 0:
++        // p[i] already holds exact target probability exp(logit - m) / Z for all 16 explicit drafter candidates.
++        // Outside-drawn tokens and the bonus row (n - 1) stay NaN so verify()'s batched tf_logprob_rows fills them.
++        if (rows_out.len == n and (w.stream.logprobs orelse 0) == 0 and l.rule_host.inv_t == 1.0) {
++            for (0..g) |i| {
++                const row = words[i * bv.law_words ..][0..bv.law_words];
++                if (row[0] != (bv.full_flag | bv.top)) continue;
++                const pick = picks[i];
++                var in_cand = false;
++                for (row[2..][0..bv.top]) |cid| {
++                    if (cid == pick) {
++                        in_cand = true;
++                        break;
++                    }
++                }
++                if (!in_cand) continue;
++                const prob = p[i].at(pick);
++                if (prob > 0 and std.math.isFinite(prob)) {
++                    rows_out[i] = .{ .token = pick, .logprob = @floatCast(@log(prob)), .count = 0 };
++                }
++            }
++        }
+     }
+ 
+     /// Attach the DFlash2 drafter whose sampled drafts block verification reads (and its laws' buffer).
+@@ -733,11 +762,25 @@ pub const Mini = struct {
+         return @intCast(h % ring);
+     }
+ 
++    fn ensureLogprobBufs(x: *Mini) !void {
++        if (x.lp_words == null) {
++            var buf = try cuda.HostBuffer.allocMapped(x.d, round_rows * lanes.logprob.words * 4);
++            errdefer buf.free();
++            const dev = try buf.device();
++            x.lp_words = buf;
++            x.lp_words_dev = dev;
++        }
++        if (x.lp_picks == null) {
++            x.lp_picks = try cuda.DeviceBuffer.alloc(x.d, round_rows * 4);
++        }
++    }
++
+     fn first(ptr: *anyopaque, s: *Stream, position: u64) anyerror!u64 {
+         const x = self(ptr);
+         const l = x.lanes.getPtr(s) orelse return error.UnknownStream;
+         if (position != l.len or l.fill != null) return error.PositionMismatch;
+         const h = x.next;
++        l.first_handle = h;
+         try x.drawRows(l, l.last, 0, 1, position, x.handle(), 0, &.{}, 0);
+         return h;
+     }
+@@ -749,10 +792,30 @@ pub const Mini = struct {
+         if (position != l.len or l.fill != null) return error.PositionMismatch;
+         _ = try x.maskWords(mask, 1);
+         const h = x.next;
++        l.first_handle = h;
+         try x.drawRows(l, l.last, 0, 1, position, x.handle(), 0, mask, 0);
+         return h;
+     }
+ 
++    /// Exact raw-distribution logprob row for the stream's first generated token (called only when s.logprobs != null).
++    fn firstRow(ptr: *anyopaque, s: *Stream) anyerror!lanes.LogprobRow {
++        const x = self(ptr);
++        const l = x.lanes.getPtr(s) orelse return error.UnknownStream;
++        const h = l.first_handle orelse return error.NoSuchToken;
++        if (h >= x.next or x.next - h > ring) return error.NoSuchToken;
++        try x.ensureLogprobBufs();
++        const v = x.vocab();
++        const k = s.logprobs orelse 0;
++        const slot_off: usize = @intCast((h % ring) * 4);
++        try x.x.toBf16(x.s, l.last, x.logits16.ptr, v);
++        try x.x.draws.logprobRows(x.s, x.logits16.ptr, v, x.tok.ptr + slot_off, k, false, x.lp_words_dev, 1);
++        try x.s.synchronize();
++        var pick: [1]u32 = undefined;
++        try x.tok.download(slot_off, std.mem.sliceAsBytes(&pick));
++        const words = x.lp_words.?.slice(u32);
++        return lanes.LogprobRow.fromWords(words[0..lanes.logprob.words], pick[0], k);
++    }
++
+     fn value(x: *Mini, feed: be.Feed) !u32 {
+         return switch (feed) {
+             .value => |v| v,
+@@ -831,10 +894,15 @@ pub const Mini = struct {
+         if (wide) for (chains) |c| if (c.tokens.len > 1) try x.m.backupSlot(x.k, x.s, c.slot);
+         x.m.hist_on = wide;
+         defer x.m.hist_on = false;
++        var any_lp = false;
++        for (out) |o| if (o.rows.len > 0) {
++            any_lp = true;
++            break;
++        };
+         const v2 = tailV2On() and !masked and x.x.draws.draw_rows_fn != null and x.x.draws.law_rows_at_fn != null;
+         // a grammar's rows need every logit: its mask may refuse every candidate the lazy head keeps; so does a
+-        // full-vocabulary block-verified window (its rows' whole log-normalizer)
+-        x.m.lazy_ok = !masked and total <= ops.Lazy.max_rows and for (windows) |w| {
++        // full-vocabulary block-verified window or any stream requesting logprobs (their whole log-normalizer)
++        x.m.lazy_ok = !masked and !any_lp and total <= ops.Lazy.max_rows and for (windows) |w| {
+             const l = x.lanes.getPtr(w.stream).?;
+             if (v2 and l.sampled and !bv.eligible(l.rule_host) and x.bvLaws(w, l, true) != null) break false;
+             var ok = true;
+@@ -849,6 +917,7 @@ pub const Mini = struct {
+         x.m.head16 = if (v2 and all_sampled) x.logits16.ptr else 0;
+         defer x.m.head16 = 0;
+         try x.m.forward(x.k, x.s, chains, false, 0, total);
++        const wrote16 = x.m.wroteHead16(total);
+         for (windows) |w| {
+             const l = x.lanes.getPtr(w.stream).?;
+             l.cut_gen = if (l.rows.items.len > 1) x.m.gen else null;
+@@ -876,12 +945,67 @@ pub const Mini = struct {
+         for (windows, out, 0..) |w, o, i| {
+             const l = x.lanes.getPtr(w.stream).?;
+             const n = l.rows.items.len;
+-            if (blocks[i]) |laws| try x.blockVerify(w, l, laws, at, got[at..][0..n]);
++            if (o.rows.len == n) {
++                for (o.rows) |*r| r.* = .{ .token = 0, .logprob = std.math.nan(f32), .count = 0 };
++            }
++            if (blocks[i]) |laws| try x.blockVerify(w, l, laws, at, got[at..][0..n], o.rows);
+             @memcpy(o.sampled[0..n], got[at..][0..n]);
+             @memcpy(o.drafts[0 .. n - 1], l.rows.items[1..]);
+             l.len = l.base + n;
+             at += n;
+         }
++        if (any_lp) {
++            try x.ensureLogprobBufs();
++            var need_rows: [round_rows]usize = undefined;
++            var need_win: [round_rows]usize = undefined;
++            var need_rel: [round_rows]usize = undefined;
++            var need_k: [round_rows]u8 = undefined;
++            var need_pick: [round_rows]u32 = undefined;
++            var need_n: usize = 0;
++            const v = x.vocab();
++            var row_at: usize = 0;
++            for (windows, out, 0..) |w, o, i| {
++                const l = x.lanes.getPtr(w.stream).?;
++                const n = l.rows.items.len;
++                if (o.rows.len == n) {
++                    const k = w.stream.logprobs orelse 0;
++                    const have16 = wrote16 or (v2 and l.sampled);
++                    var converted = false;
++                    for (0..n) |r| {
++                        if (!std.math.isNan(o.rows[r].logprob) and o.rows[r].token == o.sampled[r] and o.rows[r].count >= k) continue;
++                        if (!have16 and !converted) {
++                            try x.x.toBf16(x.s, x.m.s.logits + row_at * v * 4, x.logits16.ptr + row_at * v * 2, n * v);
++                            converted = true;
++                        }
++                        need_rows[need_n] = row_at + r;
++                        need_win[need_n] = i;
++                        need_rel[need_n] = r;
++                        need_k[need_n] = k;
++                        need_pick[need_n] = o.sampled[r];
++                        need_n += 1;
++                    }
++                }
++                row_at += n;
++            }
++            if (need_n > 0) {
++                try x.upload(x.lp_picks.?.ptr, std.mem.sliceAsBytes(need_pick[0..need_n]));
++                const wlen = lanes.logprob.words;
++                var idx: usize = 0;
++                while (idx < need_n) {
++                    const r0 = need_rows[idx];
++                    const k0 = need_k[idx];
++                    var cnt: usize = 1;
++                    while (idx + cnt < need_n and need_rows[idx + cnt] == r0 + cnt and need_k[idx + cnt] == k0) : (cnt += 1) {}
++                    try x.x.draws.logprobRows(x.s, x.logits16.ptr + r0 * v * 2, v, x.lp_picks.?.ptr + idx * 4, k0, false, x.lp_words_dev + idx * wlen * 4, cnt);
++                    idx += cnt;
++                }
++                try x.s.synchronize();
++                const words = x.lp_words.?.slice(u32);
++                for (0..need_n) |j| {
++                    out[need_win[j]].rows[need_rel[j]] = lanes.LogprobRow.fromWords(words[j * wlen ..][0..wlen], need_pick[j], need_k[j]);
++                }
++            }
++        }
+     }
+ 
+     /// Each window keeps a prefix of its rows: a cut one's length and conv states roll back to that prefix (the
+diff --git a/zig/src/native/cuda_drafted.zig b/zig/src/native/cuda_drafted.zig
+index d6ea4e1..c72ec2b 100644
+--- a/zig/src/native/cuda_drafted.zig
++++ b/zig/src/native/cuda_drafted.zig
+@@ -75,6 +75,7 @@ pub fn wrap(comptime F: type, a: Allocator, gpa: Allocator, io: std.Io, loaded:
+         problem.* = try std.fmt.allocPrint(a, "the drafter {s} cannot attach to this model ({s})", .{ dir, @errorName(e) });
+         return null;
+     };
++    h.drafted.first_rows = loaded.backend.vtable.first_row != null;
+     s.source = .{ .kind = opened.drafter.kind, .name = o.drafter_name orelse dir };
+     s.backend = h.drafted.backend();
+     s.facts = h.drafted.facts(loaded.facts);
+diff --git a/zig/src/server/chat.zig b/zig/src/server/chat.zig
+index b1f3cc3..9235f14 100644
+--- a/zig/src/server/chat.zig
++++ b/zig/src/server/chat.zig
+@@ -256,14 +256,28 @@ pub fn prepare(srv: *Server, cx: *Cx, input_in: Input, gone: anytype) Failure!Pr
+             if (budget >= 512) {
+                 const b: u64 = @intCast(@min(budget, std.math.maxInt(u32)));
+                 var w1_end: u64 = 0;
+-                if (srv.think_warn.len > 0 and srv.think_warn_pct > 0 and srv.think_warn_pct < 100) {
+-                    const w1 = b * srv.think_warn_pct / 100;
+-                    request.think_warn = srv.think_warn;
+-                    request.think_warn_at = @intCast(w1);
+-                    w1_end = w1 + srv.think_warn.len;
++                if (srv.think_warn.len > 0) {
++                    const w1_raw: ?i64 = if (f.get("thinking_warn_at")) |v| (if (v == .null) null else v.int64() orelse 0) else null;
++                    const w1: u64 = if (w1_raw) |ov|
++                        (if (ov > 0) @intCast(@min(ov, std.math.maxInt(u32))) else 0)
++                    else if (srv.think_warn_pct > 0 and srv.think_warn_pct < 100) blk: {
++                        const pct = b * srv.think_warn_pct / 100;
++                        break :blk if (srv.think_warn_max > 0) @min(pct, @as(u64, srv.think_warn_max)) else pct;
++                    } else 0;
++                    if (w1 > 0 and w1 + srv.think_warn.len < b) {
++                        request.think_warn = srv.think_warn;
++                        request.think_warn_at = @intCast(w1);
++                        w1_end = w1 + srv.think_warn.len;
++                    }
+                 }
+-                if (srv.think_warn2.len > 0 and srv.think_warn2_pct > 0 and srv.think_warn2_pct < 100) {
+-                    const w2 = b * srv.think_warn2_pct / 100;
++                if (srv.think_warn2.len > 0) {
++                    const w2_raw: ?i64 = if (f.get("thinking_warn2_at")) |v| (if (v == .null) null else v.int64() orelse 0) else null;
++                    const w2: u64 = if (w2_raw) |ov|
++                        (if (ov > 0) @intCast(@min(ov, std.math.maxInt(u32))) else 0)
++                    else if (srv.think_warn2_pct > 0 and srv.think_warn2_pct < 100)
++                        b * srv.think_warn2_pct / 100
++                    else
++                        0;
+                     if (w2 > w1_end and w2 + srv.think_warn2.len < b) {
+                         request.think_warn2 = srv.think_warn2;
+                         request.think_warn2_at = @intCast(w2);
+@@ -274,6 +288,21 @@ pub fn prepare(srv: *Server, cx: *Cx, input_in: Input, gone: anytype) Failure!Pr
+         @import("tool_think.zig").apply(&request, srv.config.tool_think_close and srv.info.capability(.thinking_budget) and (fields_mod.flag(f, "tool_call_required") orelse false), srv.think_close, srv.think_close_end);
+         // The answer quota is separate only on engines that enforce it.
+         if (srv.info.capability(.answer_limit)) @import("thinking_reserve.zig").apply(&request, srv.config.thinking_reserve, if (window > 0) window - n else std.math.maxInt(u32), srv.think_close_end);
++        if (f.get("answer_max")) |am| if (am.truthy()) {
++            const v = am.int64() orelse 0;
++            if (v > 0) {
++                if (!srv.info.capability(.answer_limit))
++                    return cx.refuse("answer_max is not supported by this native engine");
++                request.answer_max = @intCast(@min(v, std.math.maxInt(u32)));
++                if (request.think_end == null) request.think_end = srv.think_close_end;
++            }
++        };
++        // Tight KV lease bound: when both thinking_budget and answer_max are set with a forced close, the reply cannot
++        // exceed think_budget + think_close.len + answer_max; capping max_tokens keeps ledger and page-ahead in sync.
++        if (request.think_budget > 0 and request.answer_max > 0 and request.think_close.len > 0) {
++            const bound = @as(u64, request.think_budget) +| @as(u64, @intCast(request.think_close.len)) +| @as(u64, request.answer_max);
++            if (bound < request.max_tokens) request.max_tokens = @intCast(bound);
++        }
+     }
+     request.logprobs = input.logprobs;
+     request.prompt_logprobs = input.prompt_logprobs;
+diff --git a/zig/src/server/fields.zig b/zig/src/server/fields.zig
+index 1b9219a..def8527 100644
+--- a/zig/src/server/fields.zig
++++ b/zig/src/server/fields.zig
+@@ -61,7 +61,7 @@ pub fn stopOptions(cx: *Cx, fields: Value) errors.Refused!Stops {
+     return out;
+ }
+ 
+-const integer_fields = [_][]const u8{ "max_completion_tokens", "max_tokens", "seed", "thinking_budget", "top_k" };
++const integer_fields = [_][]const u8{ "answer_max", "max_completion_tokens", "max_tokens", "seed", "thinking_budget", "thinking_warn2_at", "thinking_warn_at", "top_k" };
+ 
+ /// ``parse_numbers``: the body with its numeric fields as numbers, or Python's refusal.
+ pub fn parseNumbers(cx: *Cx, fields: Value) errors.Refused!Value {
+diff --git a/zig/src/server/logprob_parts.zig b/zig/src/server/logprob_parts.zig
+index 3863113..15dbd4d 100644
+--- a/zig/src/server/logprob_parts.zig
++++ b/zig/src/server/logprob_parts.zig
+@@ -192,31 +192,49 @@ fn layout(srv: *Server, a: A, visible: []const u8, tokens: []const u32, thinking
+     var resume_at: usize = visible.len;
+     var reasoning_from: usize = 0;
+     var closed = true;
+-    if (thinking) {
+-        const m = srv.markers;
+-        const close = try rt.closeWhere(a, rt.decodeText, srv.text, tokens, srv.close_id);
+-        const split = try rt.splitThinkingAt(a, visible, finished, m, close);
+-        const seen = switch (close) {
+-            .token => true,
+-            .spelled => rt.findTag(visible, 0, m.close) != null,
+-            .pending => false,
++    if (srv.text.vtable.format == .inkling) {
++        const ink = @import("inkling_reply.zig").markers;
++        if (std.mem.indexOf(u8, visible, ink.thinking)) |t_at| {
++            reasoning_from = t_at + ink.thinking.len;
++        }
++        closed = finished or std.mem.indexOfPos(u8, visible, reasoning_from, ink.text) != null;
++        if (shown.reasoning) |r| if (r.len > 0) {
++            const at = std.mem.indexOfPos(u8, visible, reasoning_from, r) orelse visible.len;
++            if (at < visible.len) {
++                try ranges.append(a, .{ .start = at, .end = at + r.len, .channel = .reasoning, .open = !closed });
++                answer_at = at + r.len;
++            }
+         };
+-        closed = finished or (seen and split.answer.len > 0);
+-        reasoning_from = offset(visible, split.reasoning) orelse 0;
+-        answer_at = offset(visible, split.answer) orelse visible.len;
+-        if (split.answer.len > 0 and answer_at == visible.len) {
+-            // the answer joins prose written before the block to the text after its close
+-            const open_at = rt.findTag(visible, 0, m.open) orelse 0;
+-            const stray = open_at - rt.partialTag(visible[0..open_at], m.open);
+-            answer_at = 0;
+-            prose_end = stray;
+-            resume_at = visible.len -| (split.answer.len -| stray);
++        if (std.mem.indexOfPos(u8, visible, answer_at, ink.text)) |ct| {
++            answer_at = ct + ink.text.len;
++        }
++    } else {
++        if (thinking) {
++            const m = srv.markers;
++            const close = try rt.closeWhere(a, rt.decodeText, srv.text, tokens, srv.close_id);
++            const split = try rt.splitThinkingAt(a, visible, finished, m, close);
++            const seen = switch (close) {
++                .token => true,
++                .spelled => rt.findTag(visible, 0, m.close) != null,
++                .pending => false,
++            };
++            closed = finished or (seen and split.answer.len > 0);
++            reasoning_from = offset(visible, split.reasoning) orelse 0;
++            answer_at = offset(visible, split.answer) orelse visible.len;
++            if (split.answer.len > 0 and answer_at == visible.len) {
++                // the answer joins prose written before the block to the text after its close
++                const open_at = rt.findTag(visible, 0, m.open) orelse 0;
++                const stray = open_at - rt.partialTag(visible[0..open_at], m.open);
++                answer_at = 0;
++                prose_end = stray;
++                resume_at = visible.len -| (split.answer.len -| stray);
++            }
+         }
++        if (shown.reasoning) |r| if (r.len > 0) {
++            const at = std.mem.indexOfPos(u8, visible, reasoning_from, r) orelse visible.len;
++            if (at < visible.len) try ranges.append(a, .{ .start = at, .end = at + r.len, .channel = .reasoning, .open = !closed });
++        };
+     }
+-    if (shown.reasoning) |r| if (r.len > 0) {
+-        const at = std.mem.indexOfPos(u8, visible, reasoning_from, r) orelse visible.len;
+-        if (at < visible.len) try ranges.append(a, .{ .start = at, .end = at + r.len, .channel = .reasoning, .open = !closed });
+-    };
+     const calls_at = if (prose_end < visible.len) resume_at else answer_at;
+     if (shown.calls) |count| if (shown.tools.len > 0) try toolRanges(a, visible[calls_at..], shown.tools, count, calls_at, &ranges);
+     const held = ranges.items.len;
+diff --git a/zig/src/server/logprobs.zig b/zig/src/server/logprobs.zig
+index b6e2603..c3dd49f 100644
+--- a/zig/src/server/logprobs.zig
++++ b/zig/src/server/logprobs.zig
+@@ -61,8 +61,10 @@ fn promptEntry(srv: *Server, a: Allocator, o: *json.Object, id: u32, logprob: f3
+ fn entries(srv: *Server, a: Allocator, tokens: []const u32, rows: []const api.LogprobRow) error{ Failed, OutOfMemory }![]Value {
+     const content = try a.alloc(Value, tokens.len);
+     for (content, tokens, rows) |*slot, id, r| {
+-        if (r.token != id or std.math.isNan(r.logprob)) return error.Failed;
+-        const o = try entry(srv, a, id, r.logprob);
++        if (r.token != id) return error.Failed;
++        // Engine-forced tokens (think_warn / think_warn2 / think_close) carry NaN from Row.forToken; emit 0.0 (deterministic).
++        const lp_val: f32 = if (std.math.isNan(r.logprob)) 0.0 else r.logprob;
++        const o = try entry(srv, a, id, lp_val);
+         const top = try a.alloc(Value, r.count);
+         for (top, r.ids[0..r.count], r.logprobs[0..r.count]) |*t, alt, lp| t.* = .{ .object = try entry(srv, a, alt, lp) };
+         try o.put(a, "top_logprobs", .{ .array = top });
+diff --git a/zig/src/server/openai.zig b/zig/src/server/openai.zig
+index 580d024..efac3d2 100644
+--- a/zig/src/server/openai.zig
++++ b/zig/src/server/openai.zig
+@@ -133,7 +133,7 @@ pub fn plan(srv: *Server, cx: *Cx, is_chat: bool, raw: Value, format: ?[]const u
+         input.temperature = if (t == .float) t.float else std.fmt.parseFloat(f64, t.int) catch 0;
+     };
+     const sampling = try json.newObject(cx.a);
+-    for ([_][]const u8{ "temperature", "top_p", "top_k", "min_p", "presence_penalty", "frequency_penalty", "seed", "priority", "model", "draft", "thinking_budget", "ignore_eos", "return_token_ids", "stop", "grammar_budget", "deadline_s" } ++ grammar.fields) |k| if (body.get(k)) |v| try sampling.put(cx.a, k, v);
++    for ([_][]const u8{ "temperature", "top_p", "top_k", "min_p", "presence_penalty", "frequency_penalty", "seed", "priority", "model", "draft", "thinking_budget", "thinking_warn_at", "thinking_warn2_at", "answer_max", "ignore_eos", "return_token_ids", "stop", "grammar_budget", "deadline_s" } ++ grammar.fields) |k| if (body.get(k)) |v| try sampling.put(cx.a, k, v);
+     try grammar.refusal(cx, body);
+     if (input.tools.len > 0 and try tool_specs.choiceRequiresCall(cx.a, body.get("tool_choice"))) try sampling.put(cx.a, "tool_call_required", .{ .bool = true });
+     if (body.field("parallel_tool_calls")) |p| if (p == .bool and !p.bool) try sampling.put(cx.a, "tool_call_single", .{ .bool = true });
+diff --git a/zig/src/server/server.zig b/zig/src/server/server.zig
+index 4fab53a..5ec6926 100644
+--- a/zig/src/server/server.zig
++++ b/zig/src/server/server.zig
+@@ -165,6 +165,7 @@ pub const Server = struct {
+     think_start: ?u32 = null, // Inkling 2: the token that opens a thinking block inside the reply
+     think_warn: []const u32 = &.{}, // Inkling 2: the wrap-up note a budget writes inside the block before its close
+     think_warn_pct: u32 = 60, // stage-1 focus note percentage (default 60%)
++    think_warn_max: u32 = 32768, // stage-1 focus note absolute cap in tokens (default 32768; 0 disables cap)
+     think_warn2: []const u32 = &.{}, // Inkling 2: stage-2 final wrap-up note inside the block before its close
+     think_warn2_pct: u32 = 85, // stage-2 final wrap-up percentage (default 85%; 0 disables)
+     metrics: metrics.Metrics,
+@@ -281,8 +282,9 @@ pub const Server = struct {
+             if (warn.len > 0) srv.think_warn = try text.encode(a, warn, false);
+             if (warn2.len > 0) srv.think_warn2 = try text.encode(a, warn2, false);
+             if (std.c.getenv("TF_INKLING2_THINK_WARN_PCT")) |v| srv.think_warn_pct = std.fmt.parseInt(u32, std.mem.span(v), 10) catch 60;
++            if (std.c.getenv("TF_INKLING2_THINK_WARN_MAX")) |v| srv.think_warn_max = std.fmt.parseInt(u32, std.mem.span(v), 10) catch 32768;
+             if (std.c.getenv("TF_INKLING2_THINK_WARN2_PCT")) |v| srv.think_warn2_pct = std.fmt.parseInt(u32, std.mem.span(v), 10) catch 85;
+-            log.line("Inkling 2 thinking budget: warn1 {d} tok at {d}%, warn2 {d} tok at {d}%, close {d} tok", .{ srv.think_warn.len, srv.think_warn_pct, srv.think_warn2.len, srv.think_warn2_pct, srv.think_close.len });
++            log.line("Inkling 2 thinking budget: warn1 {d} tok at {d}% (max {d}), warn2 {d} tok at {d}%, close {d} tok", .{ srv.think_warn.len, srv.think_warn_pct, srv.think_warn_max, srv.think_warn2.len, srv.think_warn2_pct, srv.think_close.len });
+         };
+         srv.info.thinking_applicable = srv.close_id != null;
+         srv.info.thinking_switch = try @import("prompt.zig").thinkingSwitch(srv);

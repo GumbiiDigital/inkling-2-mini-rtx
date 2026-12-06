@@ -1,0 +1,638 @@
+diff --git a/zig/src/core/lane_cache_queue.zig b/zig/src/core/lane_cache_queue.zig
+index 002134ad2..b12fb8a58 100644
+--- a/zig/src/core/lane_cache_queue.zig
++++ b/zig/src/core/lane_cache_queue.zig
+@@ -1,5 +1,6 @@
+ //! Reservation-time protection for queued and admitted prompt resumptions, scoped to the host's serial lookup.
+ const std = @import("std");
++const lanes = @import("lanes");
+ const pc = @import("prompt_cache.zig");
+ const LaneHost = @import("lane_host.zig").LaneHost;
+ const Job = LaneHost.Job;
+@@ -68,6 +69,26 @@ pub fn interrupted(h: *LaneHost, job: *Job, stream: *anyopaque, at: u32) void {
+     keepAt(h, job, stream, at, true);
+ }
+ 
++/// Snapshot a finished stream's live post-decode KV state (`prompt ++ emitted[0..at-prompt.len]`) before release.
++pub fn keepDecoded(h: *LaneHost, job: *Job, s: *lanes.Stream, at: u32) void {
++    const store = h.cache orelse return;
++    const r = job.request;
++    if (r.promptOnly() or r.prompt_logprobs != null or r.untaught or r.max_tokens == 0) return;
++    const p_len = r.prompt.len;
++    if (at <= p_len or at - p_len > s.emitted().len) return;
++    const full = h.gpa.alloc(u32, at) catch return;
++    defer h.gpa.free(full);
++    @memcpy(full[0..p_len], r.prompt);
++    @memcpy(full[p_len..at], s.emitted()[0 .. at - p_len]);
++    if (job.key.len > 0) full[0] = job.key[0];
++    var snapshot = Snapshot.init(h, job) catch return;
++    defer snapshot.entries.deinit(h.gpa);
++    const before = store.reservation_guard;
++    store.reservation_guard = snapshot.guard();
++    defer store.reservation_guard = before;
++    _ = store.keepBornFrame(full, r.bornLen(), at, s, &.{}, &.{}, r.images, job.frame);
++}
++
+ fn keepAt(h: *LaneHost, job: *Job, stream: *anyopaque, at: u32, cancelled: bool) void {
+     const store = h.cache orelse return;
+     var snapshot = Snapshot.init(h, job) catch {
+diff --git a/zig/src/core/lane_job.zig b/zig/src/core/lane_job.zig
+index 1eff738ab..ca49e566d 100644
+--- a/zig/src/core/lane_job.zig
++++ b/zig/src/core/lane_job.zig
+@@ -68,6 +68,12 @@ pub const Job = struct {
+         keepAt(ptr, s, at, true);
+     }
+ 
++    pub fn decoded(ptr: *anyopaque, s: *lanes.Stream, at: u32) void {
++        const job: *Job = @ptrCast(@alignCast(ptr));
++        job.reported();
++        @import("lane_cache_queue.zig").keepDecoded(job.host, job, s, at);
++    }
++
+     fn keepAt(ptr: *anyopaque, s: *lanes.Stream, at: u32, cancelled: bool) void {
+         const job: *Job = @ptrCast(@alignCast(ptr));
+         job.reached = @max(job.reached, at); // a request waiting for this cut goes on, whether the store keeps it or not
+diff --git a/zig/src/core/lane_stream.zig b/zig/src/core/lane_stream.zig
+index 640638751..1f4cc2f07 100644
+--- a/zig/src/core/lane_stream.zig
++++ b/zig/src/core/lane_stream.zig
+@@ -29,7 +29,7 @@ pub fn open(h: *LaneHost, job: *Job) bool {
+         job.entry = l.entry;
+         job.kept0 = store.counts.kept;
+         job.marks = l.marks;
+-        reuse = .{ .saved = if (l.entry) |e| e.saved else null, .at = if (l.entry) |e| e.at else 0, .marks = l.marks, .hook = .{ .ptr = job, .at = Job.kept, .interrupted = Job.interrupted } };
++        reuse = .{ .saved = if (l.entry) |e| e.saved else null, .at = if (l.entry) |e| e.at else 0, .marks = l.marks, .hook = .{ .ptr = job, .at = Job.kept, .interrupted = Job.interrupted, .decoded = Job.decoded } };
+     } else |_| {};
+     if (h.proposers) |ps| {
+         job.custom = ps.make(ps.ctx, h.gpa, r.prompt, r.eos) catch return !h.drop(job, "the drafter could not start");
+diff --git a/zig/src/core/lanes/stream.zig b/zig/src/core/lanes/stream.zig
+index 5b0229443..394ef7a75 100644
+--- a/zig/src/core/lanes/stream.zig
++++ b/zig/src/core/lanes/stream.zig
+@@ -92,6 +92,7 @@ pub const MarkHook = struct {
+     ptr: *anyopaque,
+     at: *const fn (ptr: *anyopaque, s: *Stream, at: u32) void,
+     interrupted: ?*const fn (ptr: *anyopaque, s: *Stream, at: u32) void = null,
++    decoded: ?*const fn (ptr: *anyopaque, s: *Stream, at: u32) void = null,
+ };
+ 
+ /// Drafts the backend holds for the stream's next round; a tree keeps its tokens and parents on the host.
+diff --git a/zig/src/core/prompt_cache_keep.zig b/zig/src/core/prompt_cache_keep.zig
+index ca7af0ddc..4d16e1c2d 100644
+--- a/zig/src/core/prompt_cache_keep.zig
++++ b/zig/src/core/prompt_cache_keep.zig
+@@ -13,6 +13,11 @@ const rows = @import("rows_store.zig");
+ const note = pc.note;
+ const sharedKey = pc.Store.sharedKey;
+ 
++fn pruneAncestorsOn() bool {
++    const v = std.c.getenv("TF_PROMPT_CACHE_PRUNE_ANCESTORS") orelse return true;
++    return v[0] != '0';
++}
++
+ pub fn keepBorn(s: *Store, prompt: []const u32, born: u32, at: u32, owner: ?*anyopaque, starts: []const u32, spans: []const modes.Span) bool {
+     s.collectExpired();
+     const n = @as(usize, at) + s.rules.lookahead;
+@@ -97,6 +102,31 @@ pub fn keepBorn(s: *Store, prompt: []const u32, born: u32, at: u32, owner: ?*any
+     @import("prompt_cache_decay.zig").kept(s, e, prompt);
+     s.held += charged;
+     s.counts.kept += 1;
++    if (pruneAncestorsOn() and s.family.vtable.charged != null and !shared and born > 0 and s.entries.items.len > 2) {
++        var keep_parent: ?*Entry = null;
++        for (s.entries.items) |o| {
++            if (o == e or o.expired or o.borrowers > 0 or o.shared or o.branched or o.rewind) continue;
++            if (o.born >= born or o.tokens.len >= e.tokens.len) continue;
++            if (!std.mem.eql(u32, e.tokens[0..o.tokens.len], o.tokens)) continue;
++            if (s.reservation_guard) |g| if (g.protects(s, o)) continue;
++            if (keep_parent == null or o.tokens.len > keep_parent.?.tokens.len) keep_parent = o;
++        }
++        if (keep_parent) |kp| {
++            var idx: usize = 0;
++            while (idx < s.entries.items.len) {
++                const o = s.entries.items[idx];
++                if (o != e and o != kp and !o.expired and o.borrowers == 0 and !o.shared and !o.branched and !o.rewind and
++                    o.born < born and o.tokens.len < e.tokens.len and std.mem.eql(u32, e.tokens[0..o.tokens.len], o.tokens) and
++                    (s.reservation_guard == null or !s.reservation_guard.?.protects(s, o)))
++                {
++                    s.remove(idx);
++                    s.counts.trimmed += 1;
++                    continue;
++                }
++                idx += 1;
++            }
++        }
++    }
+     if (shared) learned.learn(s, e, starts);
+     if (s.disk) |r| rows.write.queued(r, e, starts);
+     if (s.family.vtable.trim) |f| f(s.family.ptr, s.budget -| s.held); // spare storage only within the budget's room
+diff --git a/zig/src/core/prompt_cache_policy.zig b/zig/src/core/prompt_cache_policy.zig
+index fdb5996d8..20dfc2270 100644
+--- a/zig/src/core/prompt_cache_policy.zig
++++ b/zig/src/core/prompt_cache_policy.zig
+@@ -30,9 +30,10 @@ fn mainIn(s: *const pc.Store, skip: ?*pc.Entry, prompt: []const u32, born: u32,
+         if (own_only and !own(e, skip, prompt)) continue;
+         const on = e.tokens.len <= prompt.len and std.mem.eql(u32, prompt[0..e.tokens.len], e.tokens);
+         const rewind = !e.expired and e.at == s.active_rewind_at and on; // the active rewind state goes last
+-        if (e.borrowers == 0 and e != skip and (oldest == null or (if (rewind != oldest_rewind) oldest_rewind else e.used < s.entries.items[oldest.?].used))) {
++        const protected = rewind or e.shared;
++        if (e.borrowers == 0 and e != skip and (oldest == null or (if (protected != oldest_rewind) oldest_rewind else e.used < s.entries.items[oldest.?].used))) {
+             oldest = i;
+-            oldest_rewind = rewind;
++            oldest_rewind = protected;
+         }
+         if (e.borrowers > 0 or e.shared or e.branched or e == skip or rewind) continue;
+         const now = (born > e.born or (born == e.born and !e.rewind)) and prompt.len > e.tokens.len and on;
+diff --git a/zig/src/families/inkling2/mini_backend.zig b/zig/src/families/inkling2/mini_backend.zig
+index 81b3f8fd6..45ed7fa3e 100644
+--- a/zig/src/families/inkling2/mini_backend.zig
++++ b/zig/src/families/inkling2/mini_backend.zig
+@@ -621,7 +621,10 @@ pub const Mini = struct {
+         s.cached = 0;
+         l.fill = x.resumeAt(s, l, p.len);
+         // shared KV: a prompt from its start holds no pages yet (a restored one holds its snapshot's)
+-        if (l.fill.? == 0) if (x.m.pages) |pg| try pg.releaseSlot(x.s, l.slot, pg.keep);
++        if (l.fill.? == 0) {
++            if (x.m.host) |arena| arena.clearSlot(x.s, l.slot);
++            if (x.m.pages) |pg| try pg.releaseSlot(x.s, l.slot, pg.keep);
++        }
+         // shared KV: map the request's whole lease (prompt, reply, a verify window) now, with one stream sync, instead of
+         // a sync and a few maps in every prompt chunk and decode window that reaches a new page (TF_INKLING2_PAGE_AHEAD=0:
+         // as it writes). The ledger leased these rows already, so this takes no memory the request did not hold.
+@@ -1101,13 +1104,30 @@ pub const Mini = struct {
+             if (x.vision) |v| v.clear(l.slot);
+             // shared KV: the stream's pages go back to the pool (its snapshots keep theirs)
+             if (x.m.pages) |pg| pg.releaseSlot(x.s, l.slot, pg.keep) catch |e| std.log.err("Inkling 2 Mini: releasing slot {d}'s KV pages: {s}", .{ l.slot, @errorName(e) });
++            if (x.m.host) |arena| arena.clearSlot(x.s, l.slot);
+             x.free[l.slot] = true;
+             l.rows.deinit(x.gpa);
+         }
+     }
+ 
++    fn decodeSnapOn() bool {
++        const v = std.c.getenv("TF_INKLING2_DECODE_SNAP") orelse return true;
++        return v[0] != '0';
++    }
++
+     fn release(ptr: *anyopaque, s: *Stream) void {
+-        self(ptr).dropLane(s);
++        const x = self(ptr);
++        if (decodeSnapOn() and s.finished and !s.isCancelled() and s.problem.len == 0) {
++            if (s.reuse.hook) |hk| if (hk.decoded) |dec| {
++                if (x.lanes.getPtr(s)) |l| {
++                    const p_len = s.prompt().len;
++                    if (l.fill == null and l.len > p_len and l.len <= x.m.context and l.len - p_len <= s.emitted().len) {
++                        dec(hk.ptr, s, @intCast(l.len));
++                    }
++                }
++            };
++        }
++        x.dropLane(s);
+     }
+ };
+ 
+diff --git a/zig/src/families/inkling2/mini_host.zig b/zig/src/families/inkling2/mini_host.zig
+index 9d5cefe2b..459b5eb15 100644
+--- a/zig/src/families/inkling2/mini_host.zig
++++ b/zig/src/families/inkling2/mini_host.zig
+@@ -1,18 +1,28 @@
+ //! Inkling 2 Mini's prompt states in pinned host memory (TF_INKLING2_KV_HOST_GIB, with TF_INKLING2_SHARED_KV=1): one
+ //! arena pinned at load, handed out in 2 MiB blocks, so a state's save and restore never pin memory on the serving
+-//! path. A kept state is the slot's whole rows through its position (whole caches and scales, sliding tails, conv
+-//! states) copied block by block; its device pages go back to the pool, and a restore maps fresh ones and copies in.
++//! path. Paged host states share immutable 2,048-row global KV columns across turns by reference count (`Col`) and copy
++//! only new columns plus the small sliding/conv/partial-page tail.
+ const std = @import("std");
+ const cuda = @import("cuda");
+ 
+ pub const block = 2 << 20;
+ const chunk_blocks = 256; // pinned in 512 MiB allocations: one failure keeps what is pinned so far
+ 
++/// One immutable 2,048-row global KV column across every full visit (K+V codes and scales), refcounted across
++/// kept states and active slots under `Arena.lock`.
++pub const Col = struct {
++    blocks: []u32,
++    refs: u32,
++    owner_gone: bool = false,
++};
++
+ pub const Arena = struct {
+     gpa: std.mem.Allocator,
+     d: *const cuda.Driver,
+     chunks: std.ArrayList(cuda.HostBuffer) = .empty,
+     free: std.ArrayList(u32) = .empty,
++    slot_cols: std.ArrayList(std.ArrayList(*Col)) = .empty,
++    orphan_bytes: u64 = 0,
+     lock: std.atomic.Value(bool) = .init(false),
+ 
+     /// Pins up to `want_bytes` (whole 512 MiB chunks, fewer if the driver refuses more).
+@@ -39,6 +49,9 @@ pub const Arena = struct {
+     }
+ 
+     pub fn deinit(a: *Arena) void {
++        for (a.slot_cols.items, 0..) |_, slot| a.clearSlot(null, slot);
++        for (a.slot_cols.items) |*list| list.deinit(a.gpa);
++        a.slot_cols.deinit(a.gpa);
+         for (a.chunks.items) |*h| h.free();
+         a.chunks.deinit(a.gpa);
+         a.free.deinit(a.gpa);
+@@ -53,6 +66,12 @@ pub const Arena = struct {
+         while (a.lock.cmpxchgWeak(false, true, .acquire, .monotonic) != null) std.atomic.spinLoopHint();
+     }
+ 
++    pub fn orphanBytes(a: *Arena) u64 {
++        a.lockIt();
++        defer a.lock.store(false, .release);
++        return a.orphan_bytes;
++    }
++
+     /// `n` blocks, or error.Inkling2HostFull (the prompt cache's budget is the arena, so this is rare).
+     pub fn take(a: *Arena, n: usize) ![]u32 {
+         const out = try a.gpa.alloc(u32, n);
+@@ -72,6 +91,138 @@ pub const Arena = struct {
+         a.gpa.free(blocks);
+     }
+ 
++    pub fn createCol(a: *Arena, blocks: []u32) !*Col {
++        const c = try a.gpa.create(Col);
++        c.* = .{ .blocks = blocks, .refs = 1, .owner_gone = false };
++        return c;
++    }
++
++    /// Copy up to `dst.len` shared columns currently resident on `slot`, retaining one ref per column.
++    pub fn copySlotCols(a: *Arena, dst: []*Col, slot: usize) usize {
++        a.lockIt();
++        defer a.lock.store(false, .release);
++        if (slot >= a.slot_cols.items.len) return 0;
++        const src = a.slot_cols.items[slot].items;
++        const n = @min(dst.len, src.len);
++        for (0..n) |i| {
++            src[i].refs += 1;
++            dst[i] = src[i];
++        }
++        return n;
++    }
++
++    /// Replace `slot`'s tracked shared columns with `cols` (retaining each), releasing old ones.
++    pub fn setSlotCols(a: *Arena, s: ?cuda.Stream, slot: usize, cols: []const *Col) !void {
++        var old: std.ArrayList(*Col) = .empty;
++        defer old.deinit(a.gpa);
++        var dead: std.ArrayList(*Col) = .empty;
++        defer dead.deinit(a.gpa);
++        {
++            a.lockIt();
++            defer a.lock.store(false, .release);
++            while (a.slot_cols.items.len <= slot) try a.slot_cols.append(a.gpa, .empty);
++            for (cols) |c| c.refs += 1;
++            old = a.slot_cols.items[slot];
++            a.slot_cols.items[slot] = .empty;
++            a.slot_cols.items[slot].appendSlice(a.gpa, cols) catch |e| {
++                for (cols) |c| c.refs -= 1;
++                a.slot_cols.items[slot].deinit(a.gpa);
++                a.slot_cols.items[slot] = old;
++                old = .empty;
++                return e;
++            };
++            for (old.items) |c| {
++                c.refs -= 1;
++                if (c.refs == 0) dead.append(a.gpa, c) catch {
++                    if (c.owner_gone) a.orphan_bytes -= @as(u64, c.blocks.len) * block;
++                    a.free.appendSliceAssumeCapacity(c.blocks);
++                    a.gpa.free(c.blocks);
++                    a.gpa.destroy(c);
++                };
++            }
++        }
++        if (dead.items.len > 0) {
++            if (s) |st| st.synchronize() catch {};
++            a.lockIt();
++            defer a.lock.store(false, .release);
++            for (dead.items) |c| {
++                if (c.owner_gone) a.orphan_bytes -= @as(u64, c.blocks.len) * block;
++                a.free.appendSliceAssumeCapacity(c.blocks);
++                a.gpa.free(c.blocks);
++                a.gpa.destroy(c);
++            }
++        }
++    }
++
++    pub fn clearSlot(a: *Arena, s: ?cuda.Stream, slot: usize) void {
++        var old: std.ArrayList(*Col) = .empty;
++        defer old.deinit(a.gpa);
++        var dead: std.ArrayList(*Col) = .empty;
++        defer dead.deinit(a.gpa);
++        {
++            a.lockIt();
++            defer a.lock.store(false, .release);
++            if (slot >= a.slot_cols.items.len or a.slot_cols.items[slot].items.len == 0) return;
++            old = a.slot_cols.items[slot];
++            a.slot_cols.items[slot] = .empty;
++            for (old.items) |c| {
++                c.refs -= 1;
++                if (c.refs == 0) dead.append(a.gpa, c) catch {
++                    if (c.owner_gone) a.orphan_bytes -= @as(u64, c.blocks.len) * block;
++                    a.free.appendSliceAssumeCapacity(c.blocks);
++                    a.gpa.free(c.blocks);
++                    a.gpa.destroy(c);
++                };
++            }
++        }
++        if (dead.items.len > 0) {
++            if (s) |st| st.synchronize() catch {};
++            a.lockIt();
++            defer a.lock.store(false, .release);
++            for (dead.items) |c| {
++                if (c.owner_gone) a.orphan_bytes -= @as(u64, c.blocks.len) * block;
++                a.free.appendSliceAssumeCapacity(c.blocks);
++                a.gpa.free(c.blocks);
++                a.gpa.destroy(c);
++            }
++        }
++    }
++
++    /// Drop a `Saved` state's column refs (caller has already synchronized the CUDA stream).
++    pub fn releaseSavedCols(a: *Arena, cols: []*Col, owned_from: usize) void {
++        a.lockIt();
++        for (cols, 0..) |c, i| {
++            c.refs -= 1;
++            if (c.refs == 0) {
++                if (c.owner_gone) a.orphan_bytes -= @as(u64, c.blocks.len) * block;
++                a.free.appendSliceAssumeCapacity(c.blocks);
++                a.gpa.free(c.blocks);
++                a.gpa.destroy(c);
++            } else if (i >= owned_from) {
++                c.owner_gone = true;
++                a.orphan_bytes += @as(u64, c.blocks.len) * block;
++            }
++        }
++        a.lock.store(false, .release);
++        a.gpa.free(cols);
++    }
++
++    /// Roll back a failed `save` before `Saved` was charged to the prompt cache.
++    pub fn rollbackSaveCols(a: *Arena, cols: []*Col, filled: usize) void {
++        a.lockIt();
++        for (cols[0..filled]) |c| {
++            c.refs -= 1;
++            if (c.refs == 0) {
++                if (c.owner_gone) a.orphan_bytes -= @as(u64, c.blocks.len) * block;
++                a.free.appendSliceAssumeCapacity(c.blocks);
++                a.gpa.free(c.blocks);
++                a.gpa.destroy(c);
++            }
++        }
++        a.lock.store(false, .release);
++        a.gpa.free(cols);
++    }
++
+     pub fn addr(a: *const Arena, b: u32) [*]u8 {
+         return a.chunks.items[b / chunk_blocks].bytes.ptr + @as(usize, b % chunk_blocks) * block;
+     }
+diff --git a/zig/src/families/inkling2/mini_snap.zig b/zig/src/families/inkling2/mini_snap.zig
+index 9d584f7ea..a3073d552 100644
+--- a/zig/src/families/inkling2/mini_snap.zig
++++ b/zig/src/families/inkling2/mini_snap.zig
+@@ -11,7 +11,10 @@ pub const Saved = struct {
+     visits: u32, // the plan's visit count it was made under (a state never crosses plans)
+     buf: cuda.DeviceBuffer,
+     pages: ?mini_pages.Snapshot = null, // shared KV: the whole caches' pages through `at`, held by reference
+-    host: ?[]u32 = null, // TF_INKLING2_KV_HOST_GIB: the whole state in these pinned blocks (`eachState` whole, end to end)
++    host: ?[]u32 = null, // TF_INKLING2_KV_HOST_GIB: whole state blocks, or tail blocks when `host_cols != null`
++    host_cols: ?[]*mini_host.Col = null, // paged host KV: shared 2,048-row global columns [0..host_cols.len)
++    host_owned_from: u32 = 0, // columns [host_owned_from..) were newly allocated and charged to this state
++    host_col_blocks: u32 = 0, // blocks per shared column
+     arena: ?*mini_host.Arena = null, // the blocks' arena
+ };
+ 
+@@ -96,7 +99,32 @@ pub fn eachState(m: *const mm.Model, slot: usize, at: usize, whole: bool, ctx: a
+ 
+ /// A host state's pieces (shared KV, whole): the whole caches' runs to `c.big` (few, long), every other piece (sliding
+ /// tails, conv states: thousands, short) to `c.small`, each with its own running offset.
++const host_col_rows: usize = 2048;
++
++fn fullVisitCount(m: *const mm.Model) usize {
++    var n: usize = 0;
++    for (m.w.plan.visits.slice()) |step| if (step.of(.full) != null) {
++        n += 1;
++    };
++    return n;
++}
++
++/// Blocks per 2,048-row shared host global-KV column (codes + scales), or null when layout falls back to whole copies.
++fn pagedHostColBlocks(m: *const mm.Model) ?usize {
++    if (m.host == null or m.pages == null or !m.head_rows or !m.kv8 or m.srow == 0 or m.dense_scales) return null;
++    if (host_col_rows * @as(usize, m.c.local.kv) * @as(usize, m.c.local.dim) != mini_host.block) return null;
++    const n_full = fullVisitCount(m);
++    if (n_full == 0) return null;
++    const scale_bytes = host_col_rows * @as(usize, m.srow) * 4;
++    const scale_blocks = std.math.divCeil(usize, n_full * 2 * scale_bytes, mini_host.block) catch return null;
++    return n_full * 2 + scale_blocks;
++}
++
+ fn eachSplit(m: *const mm.Model, slot: usize, at: usize, c: anytype) !void {
++    return eachSplitFrom(m, slot, 0, at, c);
++}
++
++fn eachSplitFrom(m: *const mm.Model, slot: usize, from_row: usize, at: usize, c: anytype) !void {
+     const Wrap = struct {
+         c: @TypeOf(c),
+         fn piece(w: @This(), dev: u64, _: usize, len: usize) anyerror!void {
+@@ -105,18 +133,21 @@ fn eachSplit(m: *const mm.Model, slot: usize, at: usize, c: anytype) !void {
+     };
+     const rb = rowBytes(m);
+     const kvh: usize = m.c.local.kv;
+-    for (m.w.plan.visits.slice(), 0..) |step, v| {
+-        if (step.of(.full) == null) continue;
+-        const len: usize = m.full.ring;
+-        for (0..2) |side| {
+-            if (m.head_rows) {
+-                try c.big(m.kv[side][v] + slot * len * kvh * rb, at * kvh * rb);
+-            } else for (0..kvh) |h| try c.big(m.kv[side][v] + ((slot * kvh + h) * len) * rb, at * rb);
+-            if (m.kv8) {
+-                if (m.srow != 0) {
+-                    const sr: usize = @as(usize, m.srow) * 4;
+-                    try c.big(m.kvs[side][v] + slot * len * sr, at * sr);
+-                } else for (0..kvh) |h| try c.big(m.kvs[side][v] + (slot * kvh + h) * len * 4, at * 4);
++    if (from_row < at) {
++        const rem = at - from_row;
++        for (m.w.plan.visits.slice(), 0..) |step, v| {
++            if (step.of(.full) == null) continue;
++            const len: usize = m.full.ring;
++            for (0..2) |side| {
++                if (m.head_rows) {
++                    try c.big(m.kv[side][v] + (slot * len + from_row) * kvh * rb, rem * kvh * rb);
++                } else for (0..kvh) |h| try c.big(m.kv[side][v] + ((slot * kvh + h) * len + from_row) * rb, rem * rb);
++                if (m.kv8) {
++                    if (m.srow != 0) {
++                        const sr: usize = @as(usize, m.srow) * 4;
++                        try c.big(m.kvs[side][v] + (slot * len + from_row) * sr, rem * sr);
++                    } else for (0..kvh) |h| try c.big(m.kvs[side][v] + ((slot * kvh + h) * len + from_row) * 4, rem * 4);
++                }
+             }
+         }
+     }
+@@ -159,6 +190,11 @@ const Count = struct {
+ /// Bytes a state at `at` takes (shared KV: its pages too, which it alone holds once its stream moves on; host states:
+ /// whole blocks of every row).
+ pub fn bytes(m: *const mm.Model, at: usize) u64 {
++    if (pagedHostColBlocks(m)) |cb| {
++        const n_cols = at / host_col_rows;
++        const tn = splitBytesFrom(m, n_cols * host_col_rows, at);
++        return @as(u64, n_cols) * cb * mini_host.block + std.mem.alignForward(u64, tn[0] + tn[1], mini_host.block);
++    }
+     if (m.host != null) return std.mem.alignForward(u64, wholeBytes(m, at), mini_host.block);
+     var n: usize = 0;
+     each(m, 0, at, Count{ .n = &n }, Count.add) catch unreachable;
+@@ -167,6 +203,10 @@ pub fn bytes(m: *const mm.Model, at: usize) u64 {
+ 
+ /// A host state's two regions: the whole caches' runs, then the small pieces (staged through `Model.host_stage`).
+ pub fn splitBytes(m: *const mm.Model, at: usize) [2]usize {
++    return splitBytesFrom(m, 0, at);
++}
++
++fn splitBytesFrom(m: *const mm.Model, from_row: usize, at: usize) [2]usize {
+     const C = struct {
+         n: *[2]usize,
+         fn big(c: @This(), _: u64, len: usize) anyerror!void {
+@@ -177,7 +217,7 @@ pub fn splitBytes(m: *const mm.Model, at: usize) [2]usize {
+         }
+     };
+     var n: [2]usize = .{ 0, 0 };
+-    eachSplit(m, 0, at, C{ .n = &n }) catch unreachable;
++    eachSplitFrom(m, 0, from_row, at, C{ .n = &n }) catch unreachable;
+     return n;
+ }
+ 
+@@ -204,17 +244,49 @@ const HostMove = struct {
+ };
+ 
+ fn hostMove(m: *const mm.Model, s: cuda.Stream, slot: usize, at: usize, arena: *mini_host.Arena, blocks: []const u32, out: bool) !void {
+-    const n = splitBytes(m, at);
++    return hostMoveFrom(m, s, slot, 0, at, arena, blocks, out);
++}
++
++fn hostMoveFrom(m: *const mm.Model, s: cuda.Stream, slot: usize, from_row: usize, at: usize, arena: *mini_host.Arena, blocks: []const u32, out: bool) !void {
++    const n = splitBytesFrom(m, from_row, at);
+     if (n[1] > m.host_stage_bytes) return error.Inkling2HostStage;
+     const copy: mini_host.Copy = .{ .d = m.d, .s = s, .arena = arena, .blocks = blocks, .out = out };
+     var big_off: usize = 0;
+     var small_off: usize = 0;
+     const h: HostMove = .{ .m = m, .s = s, .copy = copy, .big_off = &big_off, .small_off = &small_off };
+     if (!out) try copy.copy(m.host_stage, n[0], n[1]); // the small region into the stage first
+-    try eachSplit(m, slot, at, h);
++    try eachSplitFrom(m, slot, from_row, at, h);
+     if (out) try copy.copy(m.host_stage, n[0], n[1]); // the gathered small pieces out after them
+ }
+ 
++fn colMove(m: *const mm.Model, s: cuda.Stream, slot: usize, col_idx: usize, arena: *const mini_host.Arena, blocks: []const u32, out: bool) !void {
++    const n_full = fullVisitCount(m);
++    const kvh: usize = m.c.local.kv;
++    const rb = rowBytes(m);
++    const sr: usize = @as(usize, m.srow) * 4;
++    const row0 = col_idx * host_col_rows;
++    const scale_bytes = host_col_rows * sr;
++    const scale_copy: mini_host.Copy = .{ .d = m.d, .s = s, .arena = arena, .blocks = blocks, .out = out };
++    var bi: usize = 0;
++    var scale_off: usize = n_full * 2 * mini_host.block;
++    for (m.w.plan.visits.slice(), 0..) |step, v| {
++        if (step.of(.full) == null) continue;
++        const len: usize = m.full.ring;
++        for (0..2) |side| {
++            const dev_kv = m.kv[side][v] + (slot * len + row0) * kvh * rb;
++            const host_kv = arena.addr(blocks[bi]);
++            if (out)
++                try m.d.check(m.d.api.cuMemcpyDtoHAsync_v2(host_kv, dev_kv, mini_host.block, s.handle), "copy an Inkling KV column to host")
++            else
++                try m.d.check(m.d.api.cuMemcpyHtoDAsync_v2(dev_kv, host_kv, mini_host.block, s.handle), "copy an Inkling KV column from host");
++            bi += 1;
++            const dev_kvs = m.kvs[side][v] + (slot * len + row0) * sr;
++            try scale_copy.copy(dev_kvs, scale_off, scale_bytes);
++            scale_off += scale_bytes;
++        }
++    }
++}
++
+ fn wholeBytes(m: *const mm.Model, at: usize) usize {
+     var n: usize = 0;
+     eachState(m, 0, at, true, Count{ .n = &n }, Count.add) catch unreachable;
+@@ -233,14 +305,20 @@ const Copy = struct {
+     }
+ };
+ 
+-/// The storage a kept state holds: its copies, and (shared KV) the pages it alone was charged for.
++/// The storage a kept state holds: its copies, and (shared KV) the pages/columns it alone was charged for.
+ pub fn charged(k: *const Saved) u64 {
++    if (k.host_cols) |cols| {
++        const owned = cols.len - @as(usize, k.host_owned_from);
++        const tail_b = if (k.host) |h| h.len else 0;
++        return (@as(u64, owned) * k.host_col_blocks + tail_b) * mini_host.block;
++    }
+     if (k.host) |h| return @as(u64, h.len) * mini_host.block;
+     return k.buf.len + if (k.pages) |sp| sp.charged else 0;
+ }
+ 
+-/// Bytes of pages kept states hold whose charged state is gone (the prompt cache's spare storage).
++/// Bytes of pages/columns kept states hold whose charged state is gone (the prompt cache's spare storage).
+ pub fn spare(m: *const mm.Model) u64 {
++    if (m.host) |arena| return arena.orphanBytes();
+     const p = m.pages orelse return 0;
+     p.lockPool();
+     defer p.unlockPool();
+@@ -253,7 +331,30 @@ pub fn save(gpa: std.mem.Allocator, m: *const mm.Model, s: cuda.Stream, slot: us
+     const k = try gpa.create(Saved);
+     errdefer gpa.destroy(k);
+     if (m.host) |arena| {
+-        // the whole state to pinned host blocks, queued behind the chunk (a later chunk waits for the copies)
++        if (pagedHostColBlocks(m)) |cb| {
++            const n_cols = @as(usize, at) / host_col_rows;
++            const from_row = n_cols * host_col_rows;
++            const cols = try arena.gpa.alloc(*mini_host.Col, n_cols);
++            var filled = arena.copySlotCols(cols, slot);
++            const reused = filled;
++            errdefer arena.rollbackSaveCols(cols, filled);
++            for (reused..n_cols) |ci| {
++                const cblocks = try arena.take(cb);
++                errdefer arena.give(cblocks);
++                try colMove(m, s, slot, ci, arena, cblocks, true);
++                cols[ci] = try arena.createCol(cblocks);
++                filled += 1;
++            }
++            const tn = splitBytesFrom(m, from_row, at);
++            const tblocks = try arena.take(std.math.divCeil(usize, tn[0] + tn[1], mini_host.block) catch unreachable);
++            errdefer arena.give(tblocks);
++            try hostMoveFrom(m, s, slot, from_row, at, arena, tblocks, true);
++            const dev_buf = try cuda.DeviceBuffer.alloc(m.d, 256);
++            arena.setSlotCols(s, slot, cols) catch {};
++            k.* = .{ .at = at, .visits = @intCast(m.w.plan.visits.len), .buf = dev_buf, .host = tblocks, .host_cols = cols, .host_owned_from = @intCast(reused), .host_col_blocks = @intCast(cb), .arena = arena };
++            return k;
++        }
++        // fallback: the whole state to pinned host blocks
+         const n = wholeBytes(m, at);
+         const blocks = try arena.take(std.math.divCeil(usize, n, mini_host.block) catch unreachable);
+         errdefer arena.give(blocks);
+@@ -273,6 +374,17 @@ pub fn restore(m: *mm.Model, s: cuda.Stream, slot: usize, k: *const Saved) !void
+     m.promptForget(slot);
+     if (k.visits != m.w.plan.visits.len) return error.Inkling2StateOfAnotherPlan;
+     if (k.at > m.context) return error.PastContext;
++    if (k.host_cols) |cols| {
++        const p = m.pages orelse return error.Inkling2StateOfAnotherPlan;
++        const arena = m.host orelse return error.Inkling2StateOfAnotherPlan;
++        const blocks = k.host orelse return error.Inkling2StateOfAnotherPlan;
++        try p.releaseSlot(s, slot, 0);
++        try p.ensure(s, slot, 0, k.at);
++        for (cols, 0..) |col, ci| try colMove(m, s, slot, ci, arena, col.blocks, false);
++        try hostMoveFrom(m, s, slot, cols.len * host_col_rows, k.at, arena, blocks, false);
++        arena.setSlotCols(s, slot, cols) catch {};
++        return;
++    }
+     if (k.host) |blocks| {
+         // fresh pages of the slot's own under every row (inside the request's lease), then the state copied in
+         const p = m.pages orelse return error.Inkling2StateOfAnotherPlan;
+@@ -294,6 +406,7 @@ pub fn restore(m: *mm.Model, s: cuda.Stream, slot: usize, k: *const Saved) !void
+ pub fn drop(gpa: std.mem.Allocator, s: cuda.Stream, k: *Saved) void {
+     s.synchronize() catch {};
+     if (k.pages) |sp| sp.deinit();
++    if (k.host_cols) |cols| k.arena.?.releaseSavedCols(cols, k.host_owned_from);
+     if (k.host) |h| k.arena.?.give(h);
+     k.buf.free();
+     gpa.destroy(k);

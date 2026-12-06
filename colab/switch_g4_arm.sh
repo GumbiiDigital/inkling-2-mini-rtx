@@ -2,7 +2,7 @@
 # Switch Colab G4 (RTX PRO 6000 96GB) cleanly between SWE-bench Pro comparison arms:
 #   stock    -> Official thinkingmachines/Inkling-2-Mini weights + stock TensorFold v3.5 directly on :8888
 #   derisked -> Blackfrost-AI/Inkling-2-Mini-Derisked weights + stock TensorFold v3.5 directly on :8888
-#   ours     -> Blackfrost-Research/Zero-Cool-Mini weights + TensorFold v6f (:8889) + Consensus v5 proxy (:8888)
+#   ours     -> Blackfrost-Research/Zero-Cool-Mini weights + TensorFold v6g (:8889) + Consensus v5.4 proxy (:8888)
 #
 # Usage:
 #   ./switch_g4_arm.sh stock
@@ -87,6 +87,8 @@ elif [ "$ARM" = "ours" ]; then
     sleep 2
 
     set -a; source /content/inkling2/secret.env; set +a
+    export TF_INKLING2_SHARED_KV=1
+    export TF_INKLING2_KV_HOST_GIB=0
     export TF_INKLING2_THINK_WARN_MAX=32768
     export TF_REASONING_FIELD=both
     setsid /opt/tensorfold/native/bin/tensorfold-native serve /content/inkling2/models/Zero-Cool-Mini \
@@ -98,7 +100,7 @@ elif [ "$ARM" = "ours" ]; then
       --drafter /content/inkling2/models/Inkling-2-Mini-DFlash2 \
       --vision --vision-max-images 32 --vision-image-tokens 16384 \
       --kv-cache fp8 \
-      > /content/inkling2/server_v6f.log 2>&1 < /dev/null &
+      > /content/inkling2/server_v6g.log 2>&1 < /dev/null &
     for i in $(seq 1 60); do
       if curl -sf http://127.0.0.1:8889/health >/dev/null 2>&1; then
         break
@@ -107,10 +109,11 @@ elif [ "$ARM" = "ours" ]; then
     done
     curl -sf http://127.0.0.1:8889/health >/dev/null
     export DEFAULT_CONSENSUS=1
+    export TOOL_CONSENSUS_RTOK=6000
     setsid python3 -u /content/inkling2/consensus_v5_proxy.py > /content/inkling2/consensus_v5.log 2>&1 < /dev/null &
     sleep 2
     curl -sf http://127.0.0.1:8888/health >/dev/null
-    echo "[g4-ours] READY on :8888 (Zero-Cool-Mini + v6f + Consensus v5.3 DEFAULT-ON)"
+    echo "[g4-ours] READY on :8888 (Zero-Cool-Mini + v6g SHARED_KV=1 VRAM + Consensus v5.4 DEFAULT-ON)"
   ' < "$PROXY_SRC"
 else
   echo "Unknown arm: $ARM (expected stock, derisked, or ours)" >&2

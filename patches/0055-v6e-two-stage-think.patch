@@ -1,0 +1,156 @@
+diff --git a/zig/src/core/engine_api.zig b/zig/src/core/engine_api.zig
+--- a/zig/src/core/engine_api.zig
++++ b/zig/src/core/engine_api.zig
+@@ -75,6 +75,9 @@ pub const Request = struct {
+     /// reads it as its own and wraps up before the budget's close (0 or empty: the close alone).
+     think_warn: []const u32 = &.{},
+     think_warn_at: u32 = 0,
++    /// Optional second wrap-up note written inside the open think block at ``think_warn2_at`` tokens, after ``think_warn``.
++    think_warn2: []const u32 = &.{},
++    think_warn2_at: u32 = 0,
+     /// Reply tokens after ``think_end`` at most, within ``max_tokens`` (0: ``max_tokens`` alone; Info.answer_limit).
+     answer_max: u32 = 0,
+     /// The offered tools as JSON text, for drafters that propose a call's structure; empty: no tools.
+diff --git a/zig/src/core/lane_stream.zig b/zig/src/core/lane_stream.zig
+--- a/zig/src/core/lane_stream.zig
++++ b/zig/src/core/lane_stream.zig
+@@ -62,6 +62,8 @@ pub fn open(h: *LaneHost, job: *Job) bool {
+         .think_start = if (r.think_start) |t| t else -1,
+         .think_warn = r.think_warn,
+         .think_warn_at = r.think_warn_at,
++        .think_warn2 = r.think_warn2,
++        .think_warn2_at = r.think_warn2_at,
+         .answer_max = r.answer_max,
+         .logprobs = r.logprobs,
+         .prompt_logprobs = r.prompt_logprobs,
+diff --git a/zig/src/core/lanes/stream.zig b/zig/src/core/lanes/stream.zig
+--- a/zig/src/core/lanes/stream.zig
++++ b/zig/src/core/lanes/stream.zig
+@@ -134,6 +134,8 @@ pub const Spec = struct {
+     think_start: i64 = -1, // the token that opens the think block inside the reply; -1: the reply starts in it
+     think_warn: []const u32 = &.{}, // written once inside the open block at `think_warn_at` tokens, before the budget's close
+     think_warn_at: u32 = 0,
++    think_warn2: []const u32 = &.{}, // optional second note written inside the open block at `think_warn2_at` tokens
++    think_warn2_at: u32 = 0,
+     think_open: ?bool = null, // null: open when a budget is set (the server's rule)
+     answer_max: u32 = 0, // reply tokens after `think_end` at most, within `max_new` (0: `max_new` alone)
+     loop_guard: bool = false,
+@@ -175,7 +177,10 @@ pub const Stream = struct {
+     think_arm: bool = false, // with think_start: the block opens (budget, guard) when that token is written
+     think_warn: []const u32 = &.{},
+     think_warn_at: u32 = 0,
+-    warned: bool = false, // the warning is written: the next cut is the budget's close
++    think_warn2: []const u32 = &.{},
++    think_warn2_at: u32 = 0,
++    warned: bool = false, // stage-1 warning is written
++    warned2: bool = false, // stage-2 warning is written: the next cut is the budget's close
+     think_open: bool,
+     answer_max: u32,
+     answer_from: ?usize = null, // emitted() index after the first `think_end`: the answer starts there
+@@ -281,6 +286,8 @@ pub const Stream = struct {
+             .think_start = spec.think_start,
+             .think_warn = spec.think_warn,
+             .think_warn_at = spec.think_warn_at,
++            .think_warn2 = spec.think_warn2,
++            .think_warn2_at = spec.think_warn2_at,
+             .think_arm = spec.think_start >= 0 and (spec.think_budget > 0 or (spec.loop_guard and spec.think_end >= 0)),
+             .think_open = if (spec.think_start >= 0) false else spec.think_open orelse (spec.think_budget > 0 or (spec.loop_guard and spec.think_end >= 0)),
+             .answer_max = spec.answer_max,
+@@ -412,9 +419,16 @@ pub const Stream = struct {
+         return !s.warned and s.think_warn.len > 0 and s.think_warn_at > 0 and s.think_warn_at + s.think_warn.len < s.think_budget;
+     }
+ 
+-    /// The reply length the next forced write falls at: the warning's, then the budget's.
++    /// The second warning is still to come: written after stage 1, with room left before the budget's close.
++    fn warn2Due(s: *const Stream) bool {
++        return !s.warned2 and s.think_warn2.len > 0 and s.think_warn2_at > 0 and s.think_warn2_at + s.think_warn2.len < s.think_budget;
++    }
++
++    /// The reply length the next forced write falls at: stage-1 warning, stage-2 warning, then the budget's close.
+     fn cutAt(s: *const Stream) u32 {
+-        return if (s.warnDue()) s.think_warn_at else s.think_budget;
++        if (s.warnDue()) return s.think_warn_at;
++        if (s.warn2Due()) return s.think_warn2_at;
++        return s.think_budget;
+     }
+ 
+     /// The index the thinking budget replaces with `think_close[0]`, or null if the block closed first.
+@@ -447,6 +461,13 @@ pub const Stream = struct {
+             s.force.appendSliceAssumeCapacity(s.think_warn[1..]);
+             return s.think_warn[0];
+         }
++        if (s.warn2Due()) { // stage-2 final wrap-up: the block stays open through to the budget's close
++            try s.force.ensureTotalCapacity(gpa, s.think_warn2.len - 1);
++            s.warned2 = true;
++            s.force.clearRetainingCapacity();
++            s.force.appendSliceAssumeCapacity(s.think_warn2[1..]);
++            return s.think_warn2[0];
++        }
+         try s.force.ensureTotalCapacity(gpa, s.think_close.len - 1);
+         s.think_open = false;
+         s.force.clearRetainingCapacity();
+diff --git a/zig/src/server/chat.zig b/zig/src/server/chat.zig
+--- a/zig/src/server/chat.zig
++++ b/zig/src/server/chat.zig
+@@ -253,10 +253,22 @@ pub fn prepare(srv: *Server, cx: *Cx, input_in: Input, gone: anytype) Failure!Pr
+             request.think_close = srv.think_close;
+             request.think_end = srv.think_close_end;
+             request.think_start = srv.think_start;
+-            if (budget >= 512 and srv.think_warn.len > 0 and srv.think_warn_pct > 0 and srv.think_warn_pct < 100) {
+-                request.think_warn = srv.think_warn;
++            if (budget >= 512) {
+                 const b: u64 = @intCast(@min(budget, std.math.maxInt(u32)));
+-                request.think_warn_at = @intCast(b * srv.think_warn_pct / 100);
++                var w1_end: u64 = 0;
++                if (srv.think_warn.len > 0 and srv.think_warn_pct > 0 and srv.think_warn_pct < 100) {
++                    const w1 = b * srv.think_warn_pct / 100;
++                    request.think_warn = srv.think_warn;
++                    request.think_warn_at = @intCast(w1);
++                    w1_end = w1 + srv.think_warn.len;
++                }
++                if (srv.think_warn2.len > 0 and srv.think_warn2_pct > 0 and srv.think_warn2_pct < 100) {
++                    const w2 = b * srv.think_warn2_pct / 100;
++                    if (w2 > w1_end and w2 + srv.think_warn2.len < b) {
++                        request.think_warn2 = srv.think_warn2;
++                        request.think_warn2_at = @intCast(w2);
++                    }
++                }
+             }
+         }
+         @import("tool_think.zig").apply(&request, srv.config.tool_think_close and srv.info.capability(.thinking_budget) and (fields_mod.flag(f, "tool_call_required") orelse false), srv.think_close, srv.think_close_end);
+diff --git a/zig/src/server/server.zig b/zig/src/server/server.zig
+--- a/zig/src/server/server.zig
++++ b/zig/src/server/server.zig
+@@ -164,7 +164,9 @@ pub const Server = struct {
+     think_close_end: ?u32 = null,
+     think_start: ?u32 = null, // Inkling 2: the token that opens a thinking block inside the reply
+     think_warn: []const u32 = &.{}, // Inkling 2: the wrap-up note a budget writes inside the block before its close
+-    think_warn_pct: u32 = 50, // where in the budget the note falls
++    think_warn_pct: u32 = 60, // stage-1 focus note percentage (default 60%)
++    think_warn2: []const u32 = &.{}, // Inkling 2: stage-2 final wrap-up note inside the block before its close
++    think_warn2_pct: u32 = 85, // stage-2 final wrap-up percentage (default 85%; 0 disables)
+     metrics: metrics.Metrics,
+     /// Scheduler load the engine publishes as it works, and this server's identity and activity (load_ledger.zig).
+     load: api.load_ledger.Ledger,
+@@ -270,14 +272,17 @@ pub const Server = struct {
+         if (text.vtable.format == .inkling and srv.think_close.len == 0) if (text.tokenId("<|end_message|>")) |end| if (text.tokenId("<|content_thinking|>")) |open| {
+             // a budget's close in the model's own voice: a note at think_warn_pct of the budget (TF_INKLING2_THINK_WARN),
+             // then a last line and the block's end (TF_INKLING2_THINK_WRAP); "0" or empty writes the bare end
+-            const wrap = envText("TF_INKLING2_THINK_WRAP", "\n\nThat is my thinking budget. I stop deliberating here, commit to the approach above, and now give my response directly and completely: the final answer or the next tool call, with no second-guessing.\n");
+-            const warn = envText("TF_INKLING2_THINK_WARN", "\n\n(Note to self: most of my thinking budget is used. No new alternatives and no re-checking from here: I pick the simplest correct approach now and finish the plan in a few lines.)\n\n");
++            const wrap = envText("TF_INKLING2_THINK_WRAP", "\n\nThat is my thinking budget. I stop deliberating here, commit to the best concrete result derived above (never emit a placeholder 0 or blank answer), finish any remaining final step directly in my response, and end with the exact requested final answer.\n");
++            const warn = envText("TF_INKLING2_THINK_WARN", "\n\n(Check-in: I have used over half my thinking budget. Stay focused on the most promising derivation, complete the concrete calculation without restarting dead-end paths, and work steadily toward a definite answer.)\n\n");
++            const warn2 = envText("TF_INKLING2_THINK_WARN2", "\n\n(Final wrap-up: my thinking budget is almost finished. Stop exploring alternatives now, finish the exact final calculation or option selection from the work above, and lock in a concrete final answer in the next few lines.)\n\n");
+             srv.think_close = try std.mem.concat(a, u32, &.{ if (wrap.len > 0) try text.encode(a, wrap, false) else &.{}, &.{end} });
+             srv.think_close_end = end;
+             srv.think_start = open;
+             if (warn.len > 0) srv.think_warn = try text.encode(a, warn, false);
+-            if (std.c.getenv("TF_INKLING2_THINK_WARN_PCT")) |v| srv.think_warn_pct = std.fmt.parseInt(u32, std.mem.span(v), 10) catch 50;
+-            log.line("Inkling 2 thinking budget: wrap-up note of {d} tokens at {d}% of the budget, close of {d} tokens", .{ srv.think_warn.len, srv.think_warn_pct, srv.think_close.len });
++            if (warn2.len > 0) srv.think_warn2 = try text.encode(a, warn2, false);
++            if (std.c.getenv("TF_INKLING2_THINK_WARN_PCT")) |v| srv.think_warn_pct = std.fmt.parseInt(u32, std.mem.span(v), 10) catch 60;
++            if (std.c.getenv("TF_INKLING2_THINK_WARN2_PCT")) |v| srv.think_warn2_pct = std.fmt.parseInt(u32, std.mem.span(v), 10) catch 85;
++            log.line("Inkling 2 thinking budget: warn1 {d} tok at {d}%, warn2 {d} tok at {d}%, close {d} tok", .{ srv.think_warn.len, srv.think_warn_pct, srv.think_warn2.len, srv.think_warn2_pct, srv.think_close.len });
+         };
+         srv.info.thinking_applicable = srv.close_id != null;
+         srv.info.thinking_switch = try @import("prompt.zig").thinkingSwitch(srv);
