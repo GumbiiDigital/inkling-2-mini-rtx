@@ -4,6 +4,12 @@
 
 `inkling-2-mini-rtx` is a complete open-source inference recipe combining custom **TensorFold `v6h`** CUDA/Zig engine patches (`0054`–`0061`) with hardened OpenAI-compatible proxies (**Verify Proxy `v3.3`** for 32 GB RTX 5090 and **Consensus Proxy `v5.5`** for 96 GB RTX PRO 6000) for **Inkling-2-Mini** (`17.6B` total / `5.4B` active NVFP4 looped MoE, 262,144-token context, DFlash2 speculative decoding).
 
+> **Built On / Credits:** Standing on the shoulders of open-source giants —
+> **[Ash](https://github.com/ashhart)** ([@ashxhart](https://x.com/ashxhart)) — original creator & author of [**TensorFold**](https://github.com/ashhart/TensorFold) ·
+> **[Mia (`MiaAI-Lab`)](https://github.com/MiaAI-Lab)** ([@MiaAI_lab](https://x.com/MiaAI_lab)) — original author of the [**Inkling-2-Mini RTX TensorFold recipe**](https://github.com/MiaAI-Lab/Inkling-2-Mini-RTX-PRO-6000-TensorFold) (`v1`–`v3.5`, patches `0001`–`0050`) ·
+> **[Blackfrost-AI](https://github.com/Blackfrost-AI/Blackfrost-Benchmarks)** ([@Blackfrost_SI](https://x.com/Blackfrost_SI)) — `Inkling-2-Mini-Derisked` & `Zero-Cool-Mini` checkpoints and SWE-bench replication ·
+> **[Thinking Machines Lab](https://huggingface.co/thinkingmachines/Inkling-2-Mini)** (`Inkling-2-Mini` base model) & **[Inco AI](https://huggingface.co/incoai/Inkling-2-Mini-DFlash2)** (`Inkling-2-Mini-DFlash2` drafter).
+
 ![1x RTX 5090 (32 GB) Beats Claude Sonnet 5.5 on SWE-bench Pro V2 HARD-51](docs/assets/rtx5090-hard51-vs-sonnet55.png)
 
 ### Headline Verified Result
@@ -364,7 +370,14 @@ inkling-2-mini-rtx/
 
 ---
 
-## License & Attribution
+## Credits & License
+
+This recipe builds directly on the foundational open-source work of:
+
+- **Ash** ([GitHub `@ashhart`](https://github.com/ashhart) · [X `@ashxhart`](https://x.com/ashxhart)) — original creator & author of [**TensorFold**](https://github.com/ashhart/TensorFold) (`tensorfold-native`), the Zig/CUDA inference engine at the heart of this stack.
+- **Mia (`MiaAI-Lab`)** ([GitHub `MiaAI-Lab`](https://github.com/MiaAI-Lab) · [X `@MiaAI_lab`](https://x.com/MiaAI_lab)) — original author of the [**Inkling-2-Mini RTX PRO 6000**](https://github.com/MiaAI-Lab/Inkling-2-Mini-RTX-PRO-6000-TensorFold) and [**DGX Spark**](https://github.com/MiaAI-Lab/Inkling-2-Mini-DGX-Spark-TensorFold) TensorFold recipes (`v1`–`v3.5`, patches `0001`–`0050`), whose `sm_120` kernels, DFlash2 integration, and `v3.5` foundation make `v6h` possible.
+- **Blackfrost-AI** ([GitHub `Blackfrost-AI`](https://github.com/Blackfrost-AI/Blackfrost-Benchmarks) · [X `@Blackfrost_SI`](https://x.com/Blackfrost_SI)) — [`Inkling-2-Mini-Derisked`](https://huggingface.co/Blackfrost-AI/Inkling-2-Mini-Derisked) & [`Zero-Cool-Mini`](https://huggingface.co/Blackfrost-Research/Zero-Cool-Mini) weights and independent SWE-bench Pro V2 SGLang replication.
+- **Thinking Machines Lab** ([`thinkingmachines/Inkling-2-Mini`](https://huggingface.co/thinkingmachines/Inkling-2-Mini)) — base Inkling-2-Mini looped MoE model, & **Inco AI** ([`incoai/Inkling-2-Mini-DFlash2`](https://huggingface.co/incoai/Inkling-2-Mini-DFlash2)) — Apache-2.0 DFlash2 block-diffusion speculative drafter.
 
 All patches (`0054`–`0061`), OpenAI proxies, Docker Compose recipes, scripts, benchmarks, and documentation in this repository are licensed under the **Apache License 2.0** ([`LICENSE`](LICENSE)).
 

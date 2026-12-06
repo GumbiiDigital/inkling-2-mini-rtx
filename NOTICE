@@ -8,7 +8,7 @@ licensed under the Apache License, Version 2.0 (see LICENSE).
 This project builds on and orchestrates third-party open-source software and model weights
 that retain their own licenses and terms:
 
-1. TensorFold
+1. TensorFold — Original author: Ash (Ash Hart, https://github.com/ashhart, https://x.com/ashxhart)
    https://github.com/ashhart/TensorFold
    (including Jürgen Schmied's Inkling 2 Mini CUDA engine, PR #4441, commit
    dc2ca8a1785df6ee5c8489ee7cd18e29cf7b4568, fetched from https://github.com/jschmied/TensorFold)
@@ -44,7 +44,8 @@ that retain their own licenses and terms:
      OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
      SOFTWARE.
 
-2. MiaAI-Lab TensorFold Recipes (Upstream Patches 0001-0050)
+2. Mia (MiaAI-Lab / Mia's AI Lab) TensorFold Recipes (Upstream Patches 0001-0050)
+   Original author: Mia (https://github.com/MiaAI-Lab, https://x.com/MiaAI_lab)
    https://github.com/MiaAI-Lab/Inkling-2-Mini-DGX-Spark-TensorFold
    https://github.com/MiaAI-Lab/Inkling-2-Mini-RTX-PRO-6000-TensorFold
    Copyright 2026 MiaAI-Lab. Apache License, Version 2.0.

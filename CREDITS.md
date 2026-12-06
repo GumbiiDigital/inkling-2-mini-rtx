@@ -2,6 +2,13 @@
 
 `inkling-2-mini-rtx` builds on an extraordinary open-source community effort around **Inkling-2-Mini**, **TensorFold**, **DFlash2**, and **Blackwell (`sm_120`)** local inference. Our own engine patches (`0054`–`0061`), OpenAI-compatible proxies, Docker/Compose recipes, benchmark harnesses, and documentation are released under the **Apache License 2.0** ([`LICENSE`](LICENSE)). See [`NOTICE`](NOTICE) for full third-party license notices.
 
+## Foundational Authors
+
+- **Ash (Ash Hart)** ([GitHub `@ashhart`](https://github.com/ashhart) · [X `@ashxhart`](https://x.com/ashxhart)) — original creator and author of [**TensorFold**](https://github.com/ashhart/TensorFold) (`tensorfold-native`), the Zig inference engine that powers this entire stack.
+- **Mia (`MiaAI-Lab` / Mia's AI Lab)** ([GitHub `MiaAI-Lab`](https://github.com/MiaAI-Lab) · [X `@MiaAI_lab`](https://x.com/MiaAI_lab)) — original author of the [**Inkling-2-Mini RTX PRO 6000**](https://github.com/MiaAI-Lab/Inkling-2-Mini-RTX-PRO-6000-TensorFold) and [**DGX Spark**](https://github.com/MiaAI-Lab/Inkling-2-Mini-DGX-Spark-TensorFold) TensorFold recipes (`v1`–`v3.5`, patches `0001`–`0050`).
+- **Blackfrost-AI** ([GitHub `Blackfrost-AI`](https://github.com/Blackfrost-AI/Blackfrost-Benchmarks) · [X `@Blackfrost_SI`](https://x.com/Blackfrost_SI)) — `Inkling-2-Mini-Derisked` & `Zero-Cool-Mini` checkpoints and independent SWE-bench Pro V2 SGLang replication.
+- **Thinking Machines Lab** ([`thinkingmachines/Inkling-2-Mini`](https://huggingface.co/thinkingmachines/Inkling-2-Mini)) & **Inco AI** ([`incoai/Inkling-2-Mini-DFlash2`](https://huggingface.co/incoai/Inkling-2-Mini-DFlash2)) — base Inkling-2-Mini model and DFlash2 speculative drafter.
+
 ---
 
 ## Added in `inkling-2-mini-rtx` (`v6h` + Proxies `v5.5` & `v3.3`)
@@ -23,9 +30,9 @@
 
 ---
 
-## Upstream Foundation — MiaAI-Lab TensorFold `v3.5` (Patches `0001`–`0050`)
+## Upstream Foundation — Mia (`MiaAI-Lab`) TensorFold `v3.5` (Patches `0001`–`0050`)
 
-- **[MiaAI-Lab](https://github.com/MiaAI-Lab)** (Mia's AI Lab): Created the [DGX Spark](https://github.com/MiaAI-Lab/Inkling-2-Mini-DGX-Spark-TensorFold) and [RTX PRO 6000 (`sm_120`)](https://github.com/MiaAI-Lab/Inkling-2-Mini-RTX-PRO-6000-TensorFold) TensorFold `v3.5` recipes (patches `0001`–`0049` except `0004`), including:
+- **Mia ([`MiaAI-Lab`](https://github.com/MiaAI-Lab) · [@MiaAI_lab](https://x.com/MiaAI_lab))**: Original author of the [DGX Spark](https://github.com/MiaAI-Lab/Inkling-2-Mini-DGX-Spark-TensorFold) and [RTX PRO 6000 (`sm_120`)](https://github.com/MiaAI-Lab/Inkling-2-Mini-RTX-PRO-6000-TensorFold) TensorFold `v3.5` recipes (patches `0001`–`0049` except `0004`), including:
   - NVFP4 / MXFP8 Blackwell tensor-core prefill (`0014`), FP8 KV cache (`0003`), opt-in FP8 attention projections (`0012`), 4,096/8,192-row prompt chunks & wide CUDA-graph cache (`0013`, `0029`)
   - DSpark & DFlash2 CUDA drafters (`0002`, `0018`), full-vocabulary Block Verification (`0033`, `0041`), hot-vocabulary draft head (`0032`), tiled 12-bit `bf16x` LM head (`0042`), Prompt MoE V2/V3 & 3-stage FP8 prompt projections (`0045`–`0049`)
   - Native CUDA multimodal vision encoder (`0016`), structured output / `tool_choice` (`0015`), vLLM-parity `reasoning_effort` & `reasoning` fields (`0010`), and server compatibility fixes (`0017`)
@@ -46,7 +53,7 @@
 
 ## Core Engine, Kernels & Ecosystem
 
-- **[TensorFold](https://github.com/ashhart/TensorFold)** by **Ash Hart** ([ashhart](https://github.com/ashhart)) and the TensorFold contributors: the Zig inference engine (`tensorfold-native`), lane scheduler, drafter interface, and Inkling 2 family implementation (Apache-2.0; pre-0.6.0 also MIT).
+- **[TensorFold](https://github.com/ashhart/TensorFold)** by **Ash Hart** ([GitHub `ashhart`](https://github.com/ashhart) · [X `@ashxhart`](https://x.com/ashxhart)) and the TensorFold contributors: the Zig inference engine (`tensorfold-native`), lane scheduler, drafter interface, and Inkling 2 family implementation (Apache-2.0; pre-0.6.0 also MIT).
 - **Jürgen Schmied** ([jschmied](https://github.com/jschmied)): Inkling 2 Mini CUDA engine ("C4", [#4441](https://github.com/ashhart/TensorFold/pull/4441)), Mini attention shapes (#4364), NVFP4/MXFP8 core experts (#4365), and lead-branch serving fixes (#4640).
 - **ajensenwaud** ([ajensenwaud](https://github.com/ajensenwaud)): Inkling 2 reasoning/text/tool-call parser (#4124, patch `0004`), CUDA attention & core kernels (#4125, #4126), and DSpark drafter kernels (#4128).
 - **BlivionIaG** ([BlivionIaG](https://github.com/BlivionIaG)), **sethforprivacy** ([sethforprivacy](https://github.com/sethforprivacy)), **gilby** ([gilby](https://github.com/gilby)), and **akol1** ([akol1](https://github.com/akol1)): Reference Metal kernels, DSpark math/taps, prompt-cache/snapshot fixes, and Inkling 2 Mini implementation plan.
