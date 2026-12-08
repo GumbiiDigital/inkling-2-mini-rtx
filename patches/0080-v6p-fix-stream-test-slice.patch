@@ -1,0 +1,29 @@
+--- a/zig/src/core/lanes/stream.zig
++++ b/zig/src/core/lanes/stream.zig
+@@ -904,7 +904,7 @@
+     try std.testing.expect(!s.maybePromoteThink(&.{2000}));
+     try std.testing.expectEqual(@as(u8, 0), s.adapt_tier);
+     try std.testing.expectEqual(@as(u32, 1024), s.think_budget);
+-    try std.testing.expectEqual(@as(?usize, 0), s.thinkCut(&.{2000}));
++    try std.testing.expectEqual(@as(?usize, 0), s.thinkCut(&[_]u32{2000}));
+ }
+ 
+ test "adaptive effort: uncertain or backtracking stream promotes tier 0 -> 1 -> 2 suppressing premature warn1" {
+@@ -933,7 +933,7 @@
+     try std.testing.expectEqual(@as(u8, 1), s.adapt_tier);
+     try std.testing.expectEqual(@as(u32, 4096), s.think_budget);
+     try std.testing.expectEqual(@as(u32, 2457), s.think_warn_at);
+-    try std.testing.expectEqual(@as(?usize, null), s.thinkCut(&.{2000}));
++    try std.testing.expectEqual(@as(?usize, null), s.thinkCut(&[_]u32{2000}));
+     // Continue to tier 1 warn1 (2457) with high draft acceptance but active backtracking cues (500, 501).
+     for (0..20) |_| s.observeDraftRound(true, 7, 6);
+     var tok1: [1843]u32 = undefined;
+@@ -945,7 +945,7 @@
+     try std.testing.expectEqual(@as(u8, 2), s.adapt_tier);
+     try std.testing.expectEqual(@as(u32, 12288), s.think_budget);
+     try std.testing.expectEqual(@as(u32, 7372), s.think_warn_at);
+-    try std.testing.expectEqual(@as(?usize, null), s.thinkCut(&.{9000}));
++    try std.testing.expectEqual(@as(?usize, null), s.thinkCut(&[_]u32{9000}));
+ }
+ 
+ test "adaptive effort: refuses promotion on repetitive filler and on natural think_end" {

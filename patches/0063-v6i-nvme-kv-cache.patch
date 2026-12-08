@@ -1,0 +1,1401 @@
+diff --git a/zig/src/families/inkling2/inkling2.zig b/zig/src/families/inkling2/inkling2.zig
+index 4c1771f..4e0a930 100644
+--- a/zig/src/families/inkling2/inkling2.zig
++++ b/zig/src/families/inkling2/inkling2.zig
+@@ -11,6 +11,7 @@ pub const mini_weights = @import("mini_weights.zig");
+ pub const mini_model = @import("mini_model.zig");
+ pub const mini_backend = @import("mini_backend.zig");
+ pub const mini_snap = @import("mini_snap.zig");
++pub const mini_disk = @import("mini_disk.zig");
+ pub const mini_image = @import("mini_image.zig");
+ pub const mini_vision = @import("mini_vision.zig");
+ /// The DSpark drafter (mtp.safetensors) on the target's stream.
+@@ -40,6 +41,7 @@ test {
+     _ = mini_bv;
+     _ = mini_backend;
+     _ = mini_snap;
++    _ = mini_disk;
+     _ = @import("mini_pages.zig");
+     _ = mini_image;
+     _ = mini_vision;
+diff --git a/zig/src/families/inkling2/mini_backend.zig b/zig/src/families/inkling2/mini_backend.zig
+index 6e084aa..21fdb75 100644
+--- a/zig/src/families/inkling2/mini_backend.zig
++++ b/zig/src/families/inkling2/mini_backend.zig
+@@ -726,6 +726,16 @@ pub const Mini = struct {
+ 
+     /// The kept state's position, restored into the slot (0: none, not this prompt's, or another plan's).
+     fn resumeAt(x: *Mini, s: *Stream, l: *const Lane, len: usize) usize {
++        if (!s.untaught and s.images.len == 0) {
++            if (x.m.host) |arena| if (arena.disk != null) {
++                const ram_at: u32 = if (s.reuse.saved != null) s.reuse.at else 0;
++                const disk_at = snap.restoreFromDisk(x.m, x.s, l.slot, s.prompt(), ram_at);
++                if (disk_at > ram_at and disk_at < len) {
++                    s.cached = disk_at;
++                    return disk_at;
++                }
++            };
++        }
+         const saved = s.reuse.saved orelse return 0;
+         const k: *snap.Saved = @ptrCast(@alignCast(saved));
+         if (k.at != s.reuse.at or k.at == 0 or k.at >= len) {
+@@ -745,7 +755,8 @@ pub const Mini = struct {
+         const s: *const Stream = @ptrCast(@alignCast(owner orelse return error.NoOwner));
+         const l = x.lanes.getPtr(s) orelse return error.UnknownStream;
+         if ((l.fill orelse l.len) != at) return error.NotAtMark; // a state is copied only where the pass stands
+-        return snap.save(x.gpa, x.m, x.s, l.slot, at);
++        const toks: ?[]const u32 = if (!s.untaught and s.images.len == 0 and s.context.items.len >= at) s.context.items[0..at] else null;
++        return snap.saveWithTokens(x.gpa, x.m, x.s, l.slot, at, toks);
+     }
+ 
+     pub fn restoreState(x: *Mini, owner: ?*anyopaque, k: *snap.Saved) !void {
+diff --git a/zig/src/families/inkling2/mini_disk.zig b/zig/src/families/inkling2/mini_disk.zig
+new file mode 100644
+index 0000000..0270c80
+--- /dev/null
++++ b/zig/src/families/inkling2/mini_disk.zig
+@@ -0,0 +1,1001 @@
++//! Persistent content-addressed NVMe KV cache for Inkling 2 Mini (opt-in via TF_INKLING2_KV_DISK_DIR=/path).
++//! Persists immutable global-KV `Col` blocks (`col_<hex32>.kv`) and compact sliding+conv+partial-col tails
++//! (`snap_<at>_<hex32>.tail`) with a 64-byte self-validating header (magic, version, model+layout fingerprint,
++//! token count, payload byte length, and 128-bit SHA-256 checksum). Writes execute asynchronously on a single
++//! background thread after CUDA DMA events complete, using atomic temp-file + rename so crashes never corrupt
++//! cache files, bounded by TF_INKLING2_KV_DISK_GIB (default 64 GiB) with LRU/mtime eviction.
++//! When TF_INKLING2_KV_DISK_DIR is unset or empty, zero disk I/O or background threads occur (identical to v6h).
++const std = @import("std");
++const cuda = @import("cuda");
++const mini_host = @import("mini_host.zig");
++
++const Sha256 = std.crypto.hash.sha2.Sha256;
++
++const magic_col = [8]u8{ 'T', 'F', '2', 'K', 'V', 'C', 'O', 'L' };
++const magic_tail = [8]u8{ 'T', 'F', '2', 'K', 'V', 'T', 'A', 'L' };
++const format_version: u32 = 1;
++const max_pending_jobs: usize = 8;
++
++/// Fixed 64-byte on-disk header preceding every `.kv` column and `.tail` snapshot payload.
++pub const Header = extern struct {
++    magic: [8]u8,
++    version: u32,
++    flags: u32,
++    fingerprint: [16]u8,
++    n_tokens: u32,
++    col_rows: u32,
++    payload_bytes: u64,
++    payload_hash: [16]u8,
++};
++
++comptime {
++    if (@sizeOf(Header) != 64) @compileError("mini_disk.Header must be exactly 64 bytes");
++}
++
++/// TF_INKLING2_KV_DISK_DIR: directory for persistent NVMe KV cache (unset/empty = disabled).
++pub fn wantedDir() ?[]const u8 {
++    const raw = std.c.getenv("TF_INKLING2_KV_DISK_DIR") orelse return null;
++    const s = std.mem.span(raw);
++    return if (s.len == 0) null else s;
++}
++
++/// TF_INKLING2_KV_DISK_GIB: max disk budget in GiB (default 64 GiB; <= 0 disables).
++pub fn wantedBytes() u64 {
++    const v = std.c.getenv("TF_INKLING2_KV_DISK_GIB") orelse return 64 << 30;
++    const g = std.fmt.parseFloat(f64, std.mem.span(v)) catch return 64 << 30;
++    return if (g <= 0 or !std.math.isFinite(g)) 0 else @intFromFloat(g * (1 << 30));
++}
++
++/// TF_INKLING2_KV_DISK_TRACE=1: log NVMe KV cache hits, misses, writes, and evictions.
++pub fn traceOn() bool {
++    const S = struct {
++        var v: ?bool = null;
++    };
++    if (S.v == null) S.v = if (std.c.getenv("TF_INKLING2_KV_DISK_TRACE")) |e| e[0] == '1' else false;
++    return S.v.?;
++}
++
++pub fn layoutFlags(kv8: bool, full_kv8: bool, head_rows: bool, dense_scales: bool) u32 {
++    return (@as(u32, @intFromBool(kv8)) << 0) |
++        (@as(u32, @intFromBool(full_kv8)) << 1) |
++        (@as(u32, @intFromBool(head_rows)) << 2) |
++        (@as(u32, @intFromBool(dense_scales)) << 3);
++}
++
++/// 128-bit fingerprint binding disk cache files to exact checkpoint config, KV precision, and layout geometry.
++pub fn computeFingerprint(
++    gpa: std.mem.Allocator,
++    io: std.Io,
++    model_dir: []const u8,
++    visits: usize,
++    full_visits: usize,
++    hidden: usize,
++    window: usize,
++    kv_heads: usize,
++    head_dim: usize,
++    flags: u32,
++    srow: u32,
++    col_rows: usize,
++    col_bytes: usize,
++    weight_bytes: u64,
++) [16]u8 {
++    var h = Sha256.init(.{});
++    h.update("tf-ink2-kv-disk-v1");
++    var ints: [11]u64 = .{
++        @intCast(visits),
++        @intCast(full_visits),
++        @intCast(hidden),
++        @intCast(window),
++        @intCast(kv_heads),
++        @intCast(head_dim),
++        @intCast(flags),
++        @intCast(srow),
++        @intCast(col_rows),
++        @intCast(col_bytes),
++        weight_bytes,
++    };
++    for (&ints) |*v| v.* = std.mem.nativeToLittle(u64, v.*);
++    h.update(std.mem.sliceAsBytes(&ints));
++    if (std.fs.path.join(gpa, &.{ model_dir, "config.json" })) |cfg_path| {
++        defer gpa.free(cfg_path);
++        if (std.Io.Dir.cwd().readFileAlloc(io, cfg_path, gpa, .limited(2 << 20))) |cfg_bytes| {
++            defer gpa.free(cfg_bytes);
++            h.update("cfg:");
++            h.update(cfg_bytes);
++        } else |_| {
++            h.update("dir:");
++            h.update(model_dir);
++        }
++    } else |_| {
++        h.update("dir:");
++        h.update(model_dir);
++    }
++    const digest = h.finalResult();
++    return digest[0..16].*;
++}
++
++const Entry = struct {
++    size: u64,
++    mtime_ns: i96,
++};
++
++const TailKey = struct {
++    at: u32,
++    hash: [16]u8,
++};
++
++pub const Match = struct {
++    at: u32,
++    tail_hash: [16]u8,
++    col_hashes: [][16]u8,
++
++    pub fn deinit(m: *const Match, gpa: std.mem.Allocator) void {
++        gpa.free(m.col_hashes);
++    }
++};
++
++const ColWrite = struct {
++    hash: [16]u8,
++    n_tokens: u32,
++    col: *mini_host.Col,
++};
++
++const WriteJob = struct {
++    at: u32,
++    tail_hash: [16]u8,
++    tail_bytes: usize,
++    tail_col: ?*mini_host.Col,
++    cols: []ColWrite,
++    ev: ?cuda.Event,
++};
++
++pub const Store = struct {
++    gpa: std.mem.Allocator,
++    io: std.Io,
++    dir_path: []u8,
++    max_bytes: u64,
++    fingerprint: [16]u8,
++    flags: u32,
++    col_rows: u32,
++    col_bytes: usize,
++    arena: ?*mini_host.Arena,
++    cuda_d: ?*const cuda.Driver,
++    cuda_ctx: cuda.abi.Context,
++    mutex: std.Io.Mutex = .init,
++    cond: std.Io.Condition = .init,
++    cols: std.AutoHashMapUnmanaged([16]u8, Entry) = .empty,
++    tails: std.AutoHashMapUnmanaged(TailKey, Entry) = .empty,
++    tail_ats: std.ArrayList(u32) = .empty,
++    total_bytes: u64 = 0,
++    queue: std.ArrayList(WriteJob) = .empty,
++    q_head: usize = 0,
++    stop: bool = false,
++    worker: ?std.Thread = null,
++    tmp_seq: std.atomic.Value(u64) = .init(1),
++    nonce: u64 = 0,
++    // telemetry counters (under mutex)
++    disk_hits: u64 = 0,
++    disk_misses: u64 = 0,
++    cols_written: u64 = 0,
++    cols_dedup: u64 = 0,
++    tails_written: u64 = 0,
++    bytes_read: u64 = 0,
++    bytes_written: u64 = 0,
++    evictions: u64 = 0,
++
++    pub fn init(
++        gpa: std.mem.Allocator,
++        io: std.Io,
++        dir_path: []const u8,
++        max_bytes: u64,
++        fingerprint: [16]u8,
++        flags: u32,
++        col_rows: u32,
++        col_bytes: usize,
++        arena: ?*mini_host.Arena,
++        cuda_d: ?*const cuda.Driver,
++        cuda_ctx: cuda.abi.Context,
++    ) !*Store {
++        try std.Io.Dir.cwd().createDirPath(io, dir_path);
++        const owned_dir = try gpa.dupe(u8, dir_path);
++        const s = gpa.create(Store) catch |e| {
++            gpa.free(owned_dir);
++            return e;
++        };
++        const now_ns: u64 = @truncate(@as(u128, @bitCast(@as(i128, std.Io.Clock.real.now(io).toNanoseconds()))));
++        s.* = .{
++            .gpa = gpa,
++            .io = io,
++            .dir_path = owned_dir,
++            .max_bytes = max_bytes,
++            .fingerprint = fingerprint,
++            .flags = flags,
++            .col_rows = col_rows,
++            .col_bytes = col_bytes,
++            .arena = arena,
++            .cuda_d = cuda_d,
++            .cuda_ctx = cuda_ctx,
++            .nonce = std.hash.Wyhash.hash(0x7466_6b76, std.mem.asBytes(&now_ns)),
++        };
++        errdefer s.deinit();
++        try s.scanExisting();
++        if (arena != null) {
++            s.worker = try std.Thread.spawn(.{ .stack_size = 1 << 20 }, workerMain, .{s});
++        }
++        return s;
++    }
++
++    pub fn deinit(s: *Store) void {
++        if (s.worker) |t| {
++            s.mutex.lockUncancelable(s.io);
++            s.stop = true;
++            s.cond.broadcast(s.io);
++            s.mutex.unlock(s.io);
++            t.join();
++            s.worker = null;
++        }
++        // Drain any remaining queued jobs cleanly (releasing held refs and CUDA events).
++        for (s.queue.items[s.q_head..]) |*job| s.releaseJob(job);
++        s.queue.deinit(s.gpa);
++        s.cols.deinit(s.gpa);
++        s.tails.deinit(s.gpa);
++        s.tail_ats.deinit(s.gpa);
++        s.gpa.free(s.dir_path);
++        s.gpa.destroy(s);
++    }
++
++    pub fn stats(s: *Store) struct { cols: usize, tails: usize, bytes: u64 } {
++        s.mutex.lockUncancelable(s.io);
++        defer s.mutex.unlock(s.io);
++        return .{ .cols = s.cols.count(), .tails = s.tails.count(), .bytes = s.total_bytes };
++    }
++
++    fn releaseJob(s: *Store, job: *WriteJob) void {
++        if (job.ev) |*ev| {
++            ev.deinit();
++            job.ev = null;
++        }
++        if (s.arena) |arena| {
++            for (job.cols) |cw| arena.releaseCol(cw.col);
++            if (job.tail_col) |tc| arena.releaseCol(tc);
++        }
++        s.gpa.free(job.cols);
++        job.cols = &.{};
++        job.tail_col = null;
++    }
++
++    fn scanExisting(s: *Store) !void {
++        var dir = try std.Io.Dir.cwd().openDir(s.io, s.dir_path, .{ .iterate = true });
++        defer dir.close(s.io);
++        var it = dir.iterate();
++        while (try it.next(s.io)) |ent| {
++            if (std.mem.startsWith(u8, ent.name, ".tmp_")) {
++                dir.deleteFile(s.io, ent.name) catch {};
++                continue;
++            }
++            if (parseColName(ent.name)) |hash| {
++                const st = dir.statFile(s.io, ent.name, .{ .follow_symlinks = false }) catch continue;
++                if (st.size != @sizeOf(Header) + s.col_bytes) continue;
++                const gop = try s.cols.getOrPut(s.gpa, hash);
++                if (!gop.found_existing) s.total_bytes += st.size;
++                gop.value_ptr.* = .{ .size = st.size, .mtime_ns = st.mtime.toNanoseconds() };
++            } else if (parseTailName(ent.name)) |tk| {
++                const st = dir.statFile(s.io, ent.name, .{ .follow_symlinks = false }) catch continue;
++                if (st.size <= @sizeOf(Header)) continue;
++                const gop = try s.tails.getOrPut(s.gpa, tk);
++                if (!gop.found_existing) s.total_bytes += st.size;
++                gop.value_ptr.* = .{ .size = st.size, .mtime_ns = st.mtime.toNanoseconds() };
++            }
++        }
++        try s.rebuildTailAtsLocked();
++        if (s.total_bytes > s.max_bytes) s.evictLocked(&dir);
++    }
++
++    fn rebuildTailAtsLocked(s: *Store) !void {
++        s.tail_ats.clearRetainingCapacity();
++        var it = s.tails.keyIterator();
++        while (it.next()) |k| {
++            if (std.mem.indexOfScalar(u32, s.tail_ats.items, k.at) == null) {
++                try s.tail_ats.append(s.gpa, k.at);
++            }
++        }
++        std.mem.sort(u32, s.tail_ats.items, {}, std.sort.asc(u32));
++    }
++
++    /// Enqueue async persistence of new `cols` and `tail_col` for exact prefix `tokens[0..at]`.
++    /// Never blocks the serving thread on disk I/O or CUDA DMA; drops gracefully if queue is full.
++    pub fn enqueueSave(
++        s: *Store,
++        tokens: []const u32,
++        at: u32,
++        cols: []const *mini_host.Col,
++        tail_col: *mini_host.Col,
++        tail_bytes: usize,
++        ev_in: ?cuda.Event,
++    ) void {
++        var ev = ev_in;
++        const arena = s.arena orelse {
++            if (ev) |*e| e.deinit();
++            return;
++        };
++        if (at == 0 or tokens.len < at or cols.len != @as(usize, at) / s.col_rows) {
++            if (ev) |*e| e.deinit();
++            return;
++        }
++        // Compute all content-addressed hashes in one linear SHA-256 pass over tokens[0..at].
++        const col_hashes = s.gpa.alloc([16]u8, cols.len) catch {
++            if (ev) |*e| e.deinit();
++            return;
++        };
++        defer s.gpa.free(col_hashes);
++        var h = prefixHasher(s.fingerprint);
++        var pos: usize = 0;
++        for (0..cols.len) |ci| {
++            const col_end = (ci + 1) * s.col_rows;
++            updateTokens(&h, tokens[pos..col_end]);
++            pos = col_end;
++            col_hashes[ci] = finishTagged(h, "col", @intCast(col_end));
++        }
++        if (pos < at) updateTokens(&h, tokens[pos..at]);
++        const tail_hash = finishTagged(h, "tail", at);
++        const now_ns = std.Io.Clock.real.now(s.io).toNanoseconds();
++
++        var to_write: std.ArrayList(ColWrite) = .empty;
++
++        s.mutex.lockUncancelable(s.io);
++        defer s.mutex.unlock(s.io);
++        if (s.stop or (s.queue.items.len - s.q_head) >= max_pending_jobs) {
++            if (ev) |*e| e.deinit();
++            return;
++        }
++        for (cols, 0..) |col, ci| {
++            if (s.cols.getPtr(col_hashes[ci])) |ent| {
++                ent.mtime_ns = now_ns;
++                s.cols_dedup += 1;
++                continue;
++            }
++            arena.retainCol(col);
++            to_write.append(s.gpa, .{ .hash = col_hashes[ci], .n_tokens = @intCast((ci + 1) * s.col_rows), .col = col }) catch {
++                arena.releaseCol(col);
++                continue;
++            };
++        }
++        var queued_tail: ?*mini_host.Col = null;
++        if (s.tails.getPtr(.{ .at = at, .hash = tail_hash })) |ent| {
++            ent.mtime_ns = now_ns;
++        } else {
++            arena.retainCol(tail_col);
++            queued_tail = tail_col;
++        }
++        if (to_write.items.len == 0 and queued_tail == null) {
++            to_write.deinit(s.gpa);
++            if (ev) |*e| e.deinit();
++            return;
++        }
++        const owned_cols = to_write.toOwnedSlice(s.gpa) catch {
++            for (to_write.items) |cw| arena.releaseCol(cw.col);
++            to_write.deinit(s.gpa);
++            if (queued_tail) |tc| arena.releaseCol(tc);
++            if (ev) |*e| e.deinit();
++            return;
++        };
++        s.queue.append(s.gpa, .{
++            .at = at,
++            .tail_hash = tail_hash,
++            .tail_bytes = tail_bytes,
++            .tail_col = queued_tail,
++            .cols = owned_cols,
++            .ev = ev,
++        }) catch {
++            var tmp: WriteJob = .{ .at = at, .tail_hash = tail_hash, .tail_bytes = tail_bytes, .tail_col = queued_tail, .cols = owned_cols, .ev = ev };
++            s.releaseJob(&tmp);
++            return;
++        };
++        s.cond.signal(s.io);
++    }
++
++    fn workerMain(s: *Store) void {
++        if (s.cuda_d) |d| if (s.cuda_ctx != null) {
++            _ = d.api.cuCtxSetCurrent(s.cuda_ctx);
++        };
++        while (true) {
++            var job: WriteJob = blk: {
++                s.mutex.lockUncancelable(s.io);
++                defer s.mutex.unlock(s.io);
++                while (s.q_head == s.queue.items.len and !s.stop) {
++                    s.cond.waitUncancelable(s.io, &s.mutex);
++                }
++                if (s.stop) return;
++                const j = s.queue.items[s.q_head];
++                s.q_head += 1;
++                if (s.q_head == s.queue.items.len) {
++                    s.queue.clearRetainingCapacity();
++                    s.q_head = 0;
++                }
++                break :blk j;
++            };
++            s.processJob(&job);
++            s.releaseJob(&job);
++        }
++    }
++
++    fn processJob(s: *Store, job: *WriteJob) void {
++        const arena = s.arena orelse return;
++        const t0 = std.Io.Clock.awake.now(s.io).toNanoseconds();
++        if (job.ev) |*ev| {
++            ev.synchronize() catch return;
++            ev.deinit();
++            job.ev = null;
++        }
++        var dir = std.Io.Dir.cwd().openDir(s.io, s.dir_path, .{}) catch return;
++        defer dir.close(s.io);
++        var wrote_cols: usize = 0;
++        var wrote_bytes: u64 = 0;
++        for (job.cols) |cw| {
++            // Re-check existence under mutex before writing (another job might have written same col).
++            const already = blk: {
++                s.mutex.lockUncancelable(s.io);
++                defer s.mutex.unlock(s.io);
++                break :blk s.cols.contains(cw.hash);
++            };
++            if (already) continue;
++            var name_buf: [64]u8 = undefined;
++            const final_name = formatColName(&name_buf, cw.hash);
++            s.writeBlocksAtomic(&dir, final_name, magic_col, cw.n_tokens, arena, cw.col.blocks, s.col_bytes) catch |e| {
++                std.log.warn("Inkling 2 Mini NVMe KV: write {s} failed ({s})", .{ final_name, @errorName(e) });
++                continue;
++            };
++            const fsize: u64 = @sizeOf(Header) + s.col_bytes;
++            const now_ns = std.Io.Clock.real.now(s.io).toNanoseconds();
++            s.mutex.lockUncancelable(s.io);
++            const gop = s.cols.getOrPut(s.gpa, cw.hash) catch {
++                s.mutex.unlock(s.io);
++                continue;
++            };
++            if (!gop.found_existing) s.total_bytes += fsize;
++            gop.value_ptr.* = .{ .size = fsize, .mtime_ns = now_ns };
++            s.cols_written += 1;
++            s.bytes_written += fsize;
++            if (s.total_bytes > s.max_bytes) s.evictLocked(&dir);
++            s.mutex.unlock(s.io);
++            wrote_cols += 1;
++            wrote_bytes += fsize;
++        }
++        var wrote_tail = false;
++        if (job.tail_col) |tc| {
++            const tk: TailKey = .{ .at = job.at, .hash = job.tail_hash };
++            const already = blk: {
++                s.mutex.lockUncancelable(s.io);
++                defer s.mutex.unlock(s.io);
++                break :blk s.tails.contains(tk);
++            };
++            if (!already) {
++                var name_buf: [80]u8 = undefined;
++                const final_name = formatTailName(&name_buf, job.at, job.tail_hash);
++                if (s.writeBlocksAtomic(&dir, final_name, magic_tail, job.at, arena, tc.blocks, job.tail_bytes)) |_| {
++                    const fsize: u64 = @sizeOf(Header) + job.tail_bytes;
++                    const now_ns = std.Io.Clock.real.now(s.io).toNanoseconds();
++                    s.mutex.lockUncancelable(s.io);
++                    if (s.tails.getOrPut(s.gpa, tk)) |gop| {
++                        if (!gop.found_existing) {
++                            s.total_bytes += fsize;
++                            if (std.mem.indexOfScalar(u32, s.tail_ats.items, job.at) == null) {
++                                s.tail_ats.append(s.gpa, job.at) catch {};
++                                std.mem.sort(u32, s.tail_ats.items, {}, std.sort.asc(u32));
++                            }
++                        }
++                        gop.value_ptr.* = .{ .size = fsize, .mtime_ns = now_ns };
++                        s.tails_written += 1;
++                        s.bytes_written += fsize;
++                        if (s.total_bytes > s.max_bytes) s.evictLocked(&dir);
++                    } else |_| {}
++                    s.mutex.unlock(s.io);
++                    wrote_tail = true;
++                    wrote_bytes += fsize;
++                } else |e| {
++                    std.log.warn("Inkling 2 Mini NVMe KV: write {s} failed ({s})", .{ final_name, @errorName(e) });
++                }
++            }
++        }
++        if (traceOn() and (wrote_cols > 0 or wrote_tail)) {
++            const ms = @as(f64, @floatFromInt(std.Io.Clock.awake.now(s.io).toNanoseconds() - t0)) / 1e6;
++            std.log.info("[kv-disk write] at={d} new_cols={d} tail={} bytes={d:.1}MiB ms={d:.1}", .{ job.at, wrote_cols, wrote_tail, @as(f64, @floatFromInt(wrote_bytes)) / (1 << 20), ms });
++        }
++    }
++
++    fn writeBlocksAtomic(
++        s: *Store,
++        dir: *std.Io.Dir,
++        final_name: []const u8,
++        magic: [8]u8,
++        n_tokens: u32,
++        arena: *const mini_host.Arena,
++        blocks: []const u32,
++        payload_bytes: usize,
++    ) !void {
++        var hasher = Sha256.init(.{});
++        var off: usize = 0;
++        while (off < payload_bytes) {
++            const bi = off / mini_host.block;
++            const n = @min(payload_bytes - off, mini_host.block);
++            hasher.update(arena.addr(blocks[bi])[0..n]);
++            off += n;
++        }
++        const digest = hasher.finalResult();
++        const hdr: Header = .{
++            .magic = magic,
++            .version = format_version,
++            .flags = s.flags,
++            .fingerprint = s.fingerprint,
++            .n_tokens = n_tokens,
++            .col_rows = s.col_rows,
++            .payload_bytes = @intCast(payload_bytes),
++            .payload_hash = digest[0..16].*,
++        };
++        var tmp_buf: [64]u8 = undefined;
++        const seq = s.tmp_seq.fetchAdd(1, .monotonic);
++        const tmp_name = std.fmt.bufPrint(&tmp_buf, ".tmp_{x}_{d}", .{ s.nonce, seq }) catch unreachable;
++        {
++            var f = try dir.createFile(s.io, tmp_name, .{ .truncate = true });
++            errdefer {
++                f.close(s.io);
++                dir.deleteFile(s.io, tmp_name) catch {};
++            }
++            try f.writeStreamingAll(s.io, std.mem.asBytes(&hdr));
++            off = 0;
++            while (off < payload_bytes) {
++                const bi = off / mini_host.block;
++                const n = @min(payload_bytes - off, mini_host.block);
++                try f.writeStreamingAll(s.io, arena.addr(blocks[bi])[0..n]);
++                off += n;
++            }
++            f.close(s.io);
++        }
++        errdefer dir.deleteFile(s.io, tmp_name) catch {};
++        try dir.rename(tmp_name, dir.*, final_name, s.io);
++    }
++
++    /// Find the longest matching prefix `at` on NVMe with `min_at_exclusive < at < prompt.len` and `at <= max_context`
++    /// where BOTH `snap_<at>_<hash>.tail` AND every `col_<hash>.kv` for `[0..at/col_rows)` exist on disk.
++    pub fn findBestPrefix(s: *Store, prompt: []const u32, min_at_exclusive: u32, max_context: usize) !?Match {
++        if (prompt.len < 2) return null;
++        const limit: usize = @min(prompt.len - 1, max_context);
++        if (limit <= min_at_exclusive) return null;
++
++        var cands: std.ArrayList(u32) = .empty;
++        defer cands.deinit(s.gpa);
++        {
++            s.mutex.lockUncancelable(s.io);
++            defer s.mutex.unlock(s.io);
++            for (s.tail_ats.items) |at| {
++                if (at > min_at_exclusive and at <= limit) {
++                    try cands.append(s.gpa, at);
++                }
++            }
++        }
++        if (cands.items.len == 0) return null;
++
++        const max_at: usize = cands.items[cands.items.len - 1];
++        const max_cols: usize = max_at / s.col_rows;
++        const col_hashes = try s.gpa.alloc([16]u8, max_cols);
++        defer s.gpa.free(col_hashes);
++        const cand_hashes = try s.gpa.alloc([16]u8, cands.items.len);
++        defer s.gpa.free(cand_hashes);
++
++        // Single linear SHA-256 pass over prompt[0..max_at] computing all col boundary hashes + candidate tail hashes.
++        var h = prefixHasher(s.fingerprint);
++        var pos: usize = 0;
++        var next_col: usize = 0;
++        var next_cand: usize = 0;
++        while (next_col < max_cols or next_cand < cands.items.len) {
++            const col_pos: usize = if (next_col < max_cols) (next_col + 1) * s.col_rows else std.math.maxInt(usize);
++            const cand_pos: usize = if (next_cand < cands.items.len) cands.items[next_cand] else std.math.maxInt(usize);
++            const stop = @min(col_pos, cand_pos);
++            if (stop > pos) {
++                updateTokens(&h, prompt[pos..stop]);
++                pos = stop;
++            }
++            if (col_pos == stop) {
++                col_hashes[next_col] = finishTagged(h, "col", @intCast(col_pos));
++                next_col += 1;
++            }
++            if (cand_pos == stop) {
++                cand_hashes[next_cand] = finishTagged(h, "tail", @intCast(cand_pos));
++                next_cand += 1;
++            }
++        }
++
++        const now_ns = std.Io.Clock.real.now(s.io).toNanoseconds();
++        s.mutex.lockUncancelable(s.io);
++        defer s.mutex.unlock(s.io);
++        var idx: usize = cands.items.len;
++        while (idx > 0) {
++            idx -= 1;
++            const at = cands.items[idx];
++            const th = cand_hashes[idx];
++            const tent = s.tails.getPtr(.{ .at = at, .hash = th }) orelse continue;
++            const n_cols = @as(usize, at) / s.col_rows;
++            var all_cols = true;
++            for (0..n_cols) |ci| {
++                if (!s.cols.contains(col_hashes[ci])) {
++                    all_cols = false;
++                    break;
++                }
++            }
++            if (!all_cols) continue;
++            tent.mtime_ns = now_ns;
++            for (0..n_cols) |ci| {
++                if (s.cols.getPtr(col_hashes[ci])) |ce| ce.mtime_ns = now_ns;
++            }
++            s.disk_hits += 1;
++            const out_cols = try s.gpa.dupe([16]u8, col_hashes[0..n_cols]);
++            return .{ .at = at, .tail_hash = th, .col_hashes = out_cols };
++        }
++        s.disk_misses += 1;
++        return null;
++    }
++
++    pub fn readColBlocks(s: *Store, hash: [16]u8, expected_n_tokens: u32, blocks: []const u32) !void {
++        const arena = s.arena orelse return error.KvDiskNoArena;
++        var name_buf: [64]u8 = undefined;
++        const name = formatColName(&name_buf, hash);
++        s.readBlocksVerified(name, magic_col, expected_n_tokens, arena, blocks, s.col_bytes) catch |e| {
++            s.purgeCorruptCol(hash, name);
++            return e;
++        };
++        s.mutex.lockUncancelable(s.io);
++        s.bytes_read += @sizeOf(Header) + s.col_bytes;
++        s.mutex.unlock(s.io);
++    }
++
++    pub fn readTailBlocks(s: *Store, at: u32, hash: [16]u8, expected_bytes: usize, blocks: []const u32) !void {
++        const arena = s.arena orelse return error.KvDiskNoArena;
++        var name_buf: [80]u8 = undefined;
++        const name = formatTailName(&name_buf, at, hash);
++        s.readBlocksVerified(name, magic_tail, at, arena, blocks, expected_bytes) catch |e| {
++            s.purgeCorruptTail(.{ .at = at, .hash = hash }, name);
++            return e;
++        };
++        s.mutex.lockUncancelable(s.io);
++        s.bytes_read += @sizeOf(Header) + expected_bytes;
++        s.mutex.unlock(s.io);
++    }
++
++    fn readBlocksVerified(
++        s: *Store,
++        name: []const u8,
++        expected_magic: [8]u8,
++        expected_n_tokens: u32,
++        arena: *const mini_host.Arena,
++        blocks: []const u32,
++        expected_bytes: usize,
++    ) !void {
++        var dir = try std.Io.Dir.cwd().openDir(s.io, s.dir_path, .{});
++        defer dir.close(s.io);
++        const st = try dir.statFile(s.io, name, .{ .follow_symlinks = false });
++        if (st.size != @sizeOf(Header) + expected_bytes) return error.KvDiskSizeMismatch;
++        var f = try dir.openFile(s.io, name, .{});
++        defer f.close(s.io);
++        var hdr: Header = undefined;
++        if (try f.readPositionalAll(s.io, std.mem.asBytes(&hdr), 0) != @sizeOf(Header)) return error.KvDiskShortRead;
++        if (!std.mem.eql(u8, &hdr.magic, &expected_magic) or
++            hdr.version != format_version or
++            hdr.flags != s.flags or
++            !std.mem.eql(u8, &hdr.fingerprint, &s.fingerprint) or
++            hdr.n_tokens != expected_n_tokens or
++            hdr.col_rows != s.col_rows or
++            hdr.payload_bytes != expected_bytes)
++        {
++            return error.KvDiskHeaderMismatch;
++        }
++        var hasher = Sha256.init(.{});
++        var off: usize = 0;
++        while (off < expected_bytes) {
++            const bi = off / mini_host.block;
++            const n = @min(expected_bytes - off, mini_host.block);
++            const dst = arena.addr(blocks[bi])[0..n];
++            if (try f.readPositionalAll(s.io, dst, @sizeOf(Header) + off) != n) return error.KvDiskShortRead;
++            hasher.update(dst);
++            off += n;
++        }
++        const digest = hasher.finalResult();
++        if (!std.mem.eql(u8, digest[0..16], &hdr.payload_hash)) return error.KvDiskChecksumMismatch;
++    }
++
++    fn purgeCorruptCol(s: *Store, hash: [16]u8, name: []const u8) void {
++        if (std.Io.Dir.cwd().openDir(s.io, s.dir_path, .{})) |d0| {
++            var dir = d0;
++            defer dir.close(s.io);
++            dir.deleteFile(s.io, name) catch {};
++        } else |_| {}
++        s.mutex.lockUncancelable(s.io);
++        defer s.mutex.unlock(s.io);
++        if (s.cols.fetchRemove(hash)) |kv| s.total_bytes -|= kv.value.size;
++    }
++
++    fn purgeCorruptTail(s: *Store, tk: TailKey, name: []const u8) void {
++        if (std.Io.Dir.cwd().openDir(s.io, s.dir_path, .{})) |d0| {
++            var dir = d0;
++            defer dir.close(s.io);
++            dir.deleteFile(s.io, name) catch {};
++        } else |_| {}
++        s.mutex.lockUncancelable(s.io);
++        defer s.mutex.unlock(s.io);
++        if (s.tails.fetchRemove(tk)) |kv| s.total_bytes -|= kv.value.size;
++        s.rebuildTailAtsLocked() catch {};
++    }
++
++    /// Evict oldest-mtime files (cols and tails) until `total_bytes <= 90% of max_bytes`. Caller holds `mutex`.
++    fn evictLocked(s: *Store, dir: *std.Io.Dir) void {
++        const target = (s.max_bytes * 9) / 10;
++        if (s.total_bytes <= s.max_bytes) return;
++        const Victim = struct {
++            is_tail: bool,
++            at: u32,
++            hash: [16]u8,
++            size: u64,
++            mtime_ns: i96,
++            fn less(_: void, a: @This(), b: @This()) bool {
++                return a.mtime_ns < b.mtime_ns;
++            }
++        };
++        var list: std.ArrayList(Victim) = .empty;
++        defer list.deinit(s.gpa);
++        var cit = s.cols.iterator();
++        while (cit.next()) |e| {
++            list.append(s.gpa, .{ .is_tail = false, .at = 0, .hash = e.key_ptr.*, .size = e.value_ptr.size, .mtime_ns = e.value_ptr.mtime_ns }) catch return;
++        }
++        var tit = s.tails.iterator();
++        while (tit.next()) |e| {
++            list.append(s.gpa, .{ .is_tail = true, .at = e.key_ptr.at, .hash = e.key_ptr.hash, .size = e.value_ptr.size, .mtime_ns = e.value_ptr.mtime_ns }) catch return;
++        }
++        std.mem.sort(Victim, list.items, {}, Victim.less);
++        var removed_tail = false;
++        var evicted_n: u64 = 0;
++        for (list.items) |v| {
++            if (s.total_bytes <= target) break;
++            if (v.is_tail) {
++                var buf: [80]u8 = undefined;
++                const name = formatTailName(&buf, v.at, v.hash);
++                dir.deleteFile(s.io, name) catch {};
++                _ = s.tails.remove(.{ .at = v.at, .hash = v.hash });
++                removed_tail = true;
++            } else {
++                var buf: [64]u8 = undefined;
++                const name = formatColName(&buf, v.hash);
++                dir.deleteFile(s.io, name) catch {};
++                _ = s.cols.remove(v.hash);
++            }
++            s.total_bytes -|= v.size;
++            s.evictions += 1;
++            evicted_n += 1;
++        }
++        if (removed_tail) s.rebuildTailAtsLocked() catch {};
++        if (traceOn() and evicted_n > 0) {
++            std.log.info("[kv-disk evict] removed={d} remaining={d:.2}GiB cap={d:.2}GiB", .{ evicted_n, @as(f64, @floatFromInt(s.total_bytes)) / (1 << 30), @as(f64, @floatFromInt(s.max_bytes)) / (1 << 30) });
++        }
++    }
++
++    // Raw slice helpers for host unit tests (no CUDA/pinned arena required).
++    fn writeSliceAtomic(s: *Store, dir: *std.Io.Dir, final_name: []const u8, magic: [8]u8, n_tokens: u32, data: []const u8) !void {
++        var hasher = Sha256.init(.{});
++        hasher.update(data);
++        const digest = hasher.finalResult();
++        const hdr: Header = .{
++            .magic = magic,
++            .version = format_version,
++            .flags = s.flags,
++            .fingerprint = s.fingerprint,
++            .n_tokens = n_tokens,
++            .col_rows = s.col_rows,
++            .payload_bytes = @intCast(data.len),
++            .payload_hash = digest[0..16].*,
++        };
++        var tmp_buf: [64]u8 = undefined;
++        const seq = s.tmp_seq.fetchAdd(1, .monotonic);
++        const tmp_name = std.fmt.bufPrint(&tmp_buf, ".tmp_{x}_{d}", .{ s.nonce, seq }) catch unreachable;
++        {
++            var f = try dir.createFile(s.io, tmp_name, .{ .truncate = true });
++            errdefer {
++                f.close(s.io);
++                dir.deleteFile(s.io, tmp_name) catch {};
++            }
++            try f.writeStreamingAll(s.io, std.mem.asBytes(&hdr));
++            try f.writeStreamingAll(s.io, data);
++            f.close(s.io);
++        }
++        errdefer dir.deleteFile(s.io, tmp_name) catch {};
++        try dir.rename(tmp_name, dir.*, final_name, s.io);
++    }
++
++    fn readSliceVerified(s: *Store, dir: *std.Io.Dir, name: []const u8, expected_magic: [8]u8, expected_n_tokens: u32, out: []u8) !void {
++        const st = try dir.statFile(s.io, name, .{ .follow_symlinks = false });
++        if (st.size != @sizeOf(Header) + out.len) return error.KvDiskSizeMismatch;
++        var f = try dir.openFile(s.io, name, .{});
++        defer f.close(s.io);
++        var hdr: Header = undefined;
++        if (try f.readPositionalAll(s.io, std.mem.asBytes(&hdr), 0) != @sizeOf(Header)) return error.KvDiskShortRead;
++        if (!std.mem.eql(u8, &hdr.magic, &expected_magic) or
++            hdr.version != format_version or
++            hdr.flags != s.flags or
++            !std.mem.eql(u8, &hdr.fingerprint, &s.fingerprint) or
++            hdr.n_tokens != expected_n_tokens or
++            hdr.col_rows != s.col_rows or
++            hdr.payload_bytes != out.len)
++        {
++            return error.KvDiskHeaderMismatch;
++        }
++        if (try f.readPositionalAll(s.io, out, @sizeOf(Header)) != out.len) return error.KvDiskShortRead;
++        var hasher = Sha256.init(.{});
++        hasher.update(out);
++        const digest = hasher.finalResult();
++        if (!std.mem.eql(u8, digest[0..16], &hdr.payload_hash)) return error.KvDiskChecksumMismatch;
++    }
++};
++
++fn prefixHasher(fp: [16]u8) Sha256 {
++    var h = Sha256.init(.{});
++    h.update("tf-ink2-prefix-v1:");
++    h.update(&fp);
++    return h;
++}
++
++fn updateTokens(h: *Sha256, toks: []const u32) void {
++    // Little-endian serialization so hashes are endianness-independent.
++    var buf: [256]u32 = undefined;
++    var i: usize = 0;
++    while (i < toks.len) {
++        const n = @min(toks.len - i, buf.len);
++        for (0..n) |j| buf[j] = std.mem.nativeToLittle(u32, toks[i + j]);
++        h.update(std.mem.sliceAsBytes(buf[0..n]));
++        i += n;
++    }
++}
++
++fn finishTagged(base: Sha256, tag: []const u8, n_tokens: u64) [16]u8 {
++    var h = base;
++    h.update(tag);
++    var le = std.mem.nativeToLittle(u64, n_tokens);
++    h.update(std.mem.asBytes(&le));
++    const digest = h.finalResult();
++    return digest[0..16].*;
++}
++
++fn formatColName(buf: []u8, hash: [16]u8) []const u8 {
++    const hex = std.fmt.bytesToHex(hash, .lower);
++    return std.fmt.bufPrint(buf, "col_{s}.kv", .{hex}) catch unreachable;
++}
++
++fn formatTailName(buf: []u8, at: u32, hash: [16]u8) []const u8 {
++    const hex = std.fmt.bytesToHex(hash, .lower);
++    return std.fmt.bufPrint(buf, "snap_{d}_{s}.tail", .{ at, hex }) catch unreachable;
++}
++
++fn parseHexNibble(c: u8) ?u8 {
++    return switch (c) {
++        '0'...'9' => c - '0',
++        'a'...'f' => c - 'a' + 10,
++        'A'...'F' => c - 'A' + 10,
++        else => null,
++    };
++}
++
++fn parseHex16(s: []const u8) ?[16]u8 {
++    if (s.len != 32) return null;
++    var out: [16]u8 = undefined;
++    for (0..16) |i| {
++        const hi = parseHexNibble(s[i * 2]) orelse return null;
++        const lo = parseHexNibble(s[i * 2 + 1]) orelse return null;
++        out[i] = (hi << 4) | lo;
++    }
++    return out;
++}
++
++fn parseColName(name: []const u8) ?[16]u8 {
++    if (!std.mem.startsWith(u8, name, "col_") or !std.mem.endsWith(u8, name, ".kv")) return null;
++    return parseHex16(name[4 .. name.len - 3]);
++}
++
++fn parseTailName(name: []const u8) ?TailKey {
++    if (!std.mem.startsWith(u8, name, "snap_") or !std.mem.endsWith(u8, name, ".tail")) return null;
++    const body = name[5 .. name.len - 5];
++    const sep = std.mem.indexOfScalar(u8, body, '_') orelse return null;
++    const at = std.fmt.parseInt(u32, body[0..sep], 10) catch return null;
++    if (at == 0) return null;
++    const hash = parseHex16(body[sep + 1 ..]) orelse return null;
++    return .{ .at = at, .hash = hash };
++}
++
++test "mini_disk: filename formatting/parsing, restart reload, prefix match, corruption guard, and LRU eviction" {
++    const gpa = std.testing.allocator;
++    const io = std.testing.io;
++    var tmp = std.testing.tmpDir(.{});
++    defer tmp.cleanup();
++    const dir_path = try std.fmt.allocPrint(gpa, ".zig-cache/tmp/{s}", .{tmp.sub_path});
++    defer gpa.free(dir_path);
++
++    const fp: [16]u8 = .{ 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16 };
++    const col_rows: u32 = 4;
++    const col_bytes: usize = 32;
++    const flags = layoutFlags(true, false, true, false);
++
++    // Filename round-trip
++    var cb: [64]u8 = undefined;
++    var tb: [80]u8 = undefined;
++    const cname = formatColName(&cb, fp);
++    try std.testing.expectEqualDeep(fp, parseColName(cname).?);
++    const tname = formatTailName(&tb, 10, fp);
++    try std.testing.expectEqualDeep(TailKey{ .at = 10, .hash = fp }, parseTailName(tname).?);
++
++    // Write 2 cols (at 4, 8) + 1 tail (at 10) for prompt[0..10]
++    const prompt = [_]u32{ 11, 22, 33, 44, 55, 66, 77, 88, 99, 111, 222, 333 };
++    var h = prefixHasher(fp);
++    updateTokens(&h, prompt[0..4]);
++    const h_c0 = finishTagged(h, "col", 4);
++    updateTokens(&h, prompt[4..8]);
++    const h_c1 = finishTagged(h, "col", 8);
++    updateTokens(&h, prompt[8..10]);
++    const h_t10 = finishTagged(h, "tail", 10);
++
++    {
++        const s = try Store.init(gpa, io, dir_path, 4096, fp, flags, col_rows, col_bytes, null, null, null);
++        defer s.deinit();
++        var d = try std.Io.Dir.cwd().openDir(io, dir_path, .{});
++        defer d.close(io);
++        const c0_data: [col_bytes]u8 = @splat(0xAA);
++        const c1_data: [col_bytes]u8 = @splat(0xBB);
++        const t_data: [20]u8 = @splat(0xCC);
++        try s.writeSliceAtomic(&d, formatColName(&cb, h_c0), magic_col, 4, &c0_data);
++        try s.writeSliceAtomic(&d, formatColName(&cb, h_c1), magic_col, 8, &c1_data);
++        try s.writeSliceAtomic(&d, formatTailName(&tb, 10, h_t10), magic_tail, 10, &t_data);
++        // Also leave a stale temp file to verify restart cleanup.
++        const stale = try d.createFile(io, ".tmp_crash_99", .{ .truncate = true });
++        stale.close(io);
++    }
++
++    // Simulate full server restart: fresh Store scans directory and finds exact 10-token match for 12-token prompt.
++    {
++        const s = try Store.init(gpa, io, dir_path, 4096, fp, flags, col_rows, col_bytes, null, null, null);
++        defer s.deinit();
++        const st = s.stats();
++        try std.testing.expectEqual(@as(usize, 2), st.cols);
++        try std.testing.expectEqual(@as(usize, 1), st.tails);
++
++        const m = (try s.findBestPrefix(&prompt, 0, 1024)).?;
++        defer m.deinit(gpa);
++        try std.testing.expectEqual(@as(u32, 10), m.at);
++        try std.testing.expectEqualDeep(h_t10, m.tail_hash);
++        try std.testing.expectEqual(@as(usize, 2), m.col_hashes.len);
++        try std.testing.expectEqualDeep(h_c0, m.col_hashes[0]);
++        try std.testing.expectEqualDeep(h_c1, m.col_hashes[1]);
++
++        // RAM already has >= 10 -> disk skipped.
++        try std.testing.expect((try s.findBestPrefix(&prompt, 10, 1024)) == null);
++        // Exact length == 10 (no remaining token for final logits) -> disk skipped.
++        try std.testing.expect((try s.findBestPrefix(prompt[0..10], 0, 1024)) == null);
++
++        // Verify verified read and corruption rejection.
++        var d = try std.Io.Dir.cwd().openDir(io, dir_path, .{});
++        defer d.close(io);
++        var buf: [col_bytes]u8 = undefined;
++        try s.readSliceVerified(&d, formatColName(&cb, h_c0), magic_col, 4, &buf);
++        const expected_c0: [col_bytes]u8 = @splat(0xAA);
++        try std.testing.expectEqualSlices(u8, &expected_c0, &buf);
++
++        // Corrupt 1 byte in col0 and confirm SHA-256 rejects it.
++        {
++            var f = try d.openFile(io, formatColName(&cb, h_c0), .{ .mode = .read_write });
++            defer f.close(io);
++            const flip = [_]u8{0x55};
++            try f.writePositionalAll(io, &flip, @sizeOf(Header));
++        }
++        try std.testing.expectError(error.KvDiskChecksumMismatch, s.readSliceVerified(&d, formatColName(&cb, h_c0), magic_col, 4, &buf));
++    }
++
++    // Verify LRU eviction trims store when restarted with tight capacity cap (128 bytes < 3 files).
++    {
++        const s = try Store.init(gpa, io, dir_path, 128, fp, flags, col_rows, col_bytes, null, null, null);
++        defer s.deinit();
++        try std.testing.expect(s.stats().bytes <= 128);
++    }
++}
+diff --git a/zig/src/families/inkling2/mini_host.zig b/zig/src/families/inkling2/mini_host.zig
+index b0a9cbb..7663efa 100644
+--- a/zig/src/families/inkling2/mini_host.zig
++++ b/zig/src/families/inkling2/mini_host.zig
+@@ -4,6 +4,7 @@
+ //! only new columns plus the small sliding/conv/partial-page tail.
+ const std = @import("std");
+ const cuda = @import("cuda");
++const mini_disk = @import("mini_disk.zig");
+ 
+ pub const block = 2 << 20;
+ const chunk_blocks = 256; // pinned in 512 MiB allocations: one failure keeps what is pinned so far
+@@ -15,6 +16,7 @@ pub const Col = struct {
+     blocks: []u32,
+     refs: u32,
+     owner_gone: bool = false,
++    uncharged: bool = false, // restored from NVMe disk cache, not yet charged to any RAM PromptCache entry
+ };
+ 
+ /// Lightweight host-side record of what is currently resident in GPU VRAM on a cache slot (no refcounts held).
+@@ -52,6 +54,8 @@ pub const Arena = struct {
+     async_dma: bool = true,
+     /// Keep released slots' GPU KV pages warm and reclaimable under pressure (TF_INKLING2_HOST_HOT_SLOT=0 disables).
+     hot_slot: bool = true,
++    /// Optional persistent content-addressed NVMe KV cache (TF_INKLING2_KV_DISK_DIR=/path; null = disabled).
++    disk: ?*mini_disk.Store = null,
+ 
+     /// Pins up to `want_bytes` (whole 512 MiB chunks, fewer if the driver refuses more).
+     pub fn init(gpa: std.mem.Allocator, d: *const cuda.Driver, want_bytes: u64) !*Arena {
+@@ -87,6 +91,11 @@ pub const Arena = struct {
+     }
+ 
+     pub fn deinit(a: *Arena) void {
++        // Stop background disk writer first so all held Col refs and CUDA events finish before chunks/streams free.
++        if (a.disk) |ds| {
++            ds.deinit();
++            a.disk = null;
++        }
+         if (a.copy_s) |*cs| cs.deinit();
+         if (a.compute_ev) |*ev| ev.deinit();
+         if (a.stage_ev) |*ev| ev.deinit();
+@@ -153,6 +162,48 @@ pub const Arena = struct {
+         return c;
+     }
+ 
++    pub fn freeCount(a: *Arena) usize {
++        a.lockIt();
++        defer a.lock.store(false, .release);
++        return a.free.items.len;
++    }
++
++    pub fn retainCol(a: *Arena, c: *Col) void {
++        a.lockIt();
++        c.refs += 1;
++        a.lock.store(false, .release);
++    }
++
++    pub fn releaseCol(a: *Arena, c: *Col) void {
++        a.lockIt();
++        c.refs -= 1;
++        const dead = c.refs == 0;
++        if (dead) {
++            if (c.owner_gone) a.orphan_bytes -= @as(u64, c.blocks.len) * block;
++            a.free.appendSliceAssumeCapacity(c.blocks);
++        }
++        a.lock.store(false, .release);
++        if (dead) {
++            a.gpa.free(c.blocks);
++            a.gpa.destroy(c);
++        }
++    }
++
++    /// Claim ownership of any disk-restored uncharged columns so the first RAM PromptCache save accounts for them.
++    /// Returns the index `owned_from` from which this Saved is charged (normally `reused.len`; 0 if uncharged).
++    pub fn claimUnchargedCols(a: *Arena, reused: []*Col) usize {
++        a.lockIt();
++        defer a.lock.store(false, .release);
++        var first_uncharged: usize = reused.len;
++        for (reused, 0..) |c, i| {
++            if (c.uncharged) {
++                if (first_uncharged == reused.len) first_uncharged = i;
++                c.uncharged = false;
++            }
++        }
++        return first_uncharged;
++    }
++
+     pub fn waitStage(a: *Arena, s: cuda.Stream) !void {
+         if (!a.stage_busy) return;
+         const ev = a.stage_ev orelse return;
+diff --git a/zig/src/families/inkling2/mini_native.zig b/zig/src/families/inkling2/mini_native.zig
+index 62566f3..995c5e2 100644
+--- a/zig/src/families/inkling2/mini_native.zig
++++ b/zig/src/families/inkling2/mini_native.zig
+@@ -13,6 +13,7 @@ const dflash = @import("mini_dflash.zig");
+ const mini_vision = @import("mini_vision.zig");
+ const mini_pages = @import("mini_pages.zig");
+ const mini_host = @import("mini_host.zig");
++const mini_disk = @import("mini_disk.zig");
+ const attn = @import("kernels.zig");
+ 
+ pub const model_type = "inkling2_loop";
+@@ -152,7 +153,43 @@ pub fn open(gpa: std.mem.Allocator, io: std.Io, ctx: *const cuda.Context, dir: [
+             };
+             try own.m.hostStage(snap.splitBytes(&own.m, context)[1]);
+             std.log.info("Inkling 2 Mini host KV: prompt states in {d:.1} GiB of pinned host memory (TF_INKLING2_KV_HOST_GIB; async_dma={}, hot_slot={}), not on the card", .{ gib(arena.bytes()), arena.async_dma, arena.hot_slot });
++            if (mini_disk.wantedDir()) |disk_dir| {
++                const disk_cap = mini_disk.wantedBytes();
++                if (disk_cap > 0) {
++                    if (snap.hostColBytes(&own.m)) |col_bytes| {
++                        const col_rows = snap.hostColRows(&own.m);
++                        const flags = mini_disk.layoutFlags(own.m.kv8, own.m.full_kv8, own.m.head_rows, own.m.dense_scales);
++                        const fp = mini_disk.computeFingerprint(
++                            gpa,
++                            io,
++                            dir,
++                            own.w.plan.visits.len,
++                            snap.fullVisitCount(&own.m),
++                            own.w.config.text.hidden,
++                            own.w.config.text.window,
++                            own.w.config.text.local.kv,
++                            own.w.config.text.local.dim,
++                            flags,
++                            own.m.srow,
++                            col_rows,
++                            col_bytes,
++                            own.w.bytes,
++                        );
++                        if (mini_disk.Store.init(gpa, io, disk_dir, disk_cap, fp, flags, @intCast(col_rows), col_bytes, arena, ctx.d, ctx.handle)) |ds| {
++                            arena.disk = ds;
++                            const st = ds.stats();
++                            std.log.info("Inkling 2 Mini NVMe KV cache: {s} (cap {d:.1} GiB, {d} cols + {d} tails warm, {d:.2} GiB on disk)", .{ disk_dir, gib(disk_cap), st.cols, st.tails, gib(st.bytes) });
++                        } else |e| {
++                            std.log.warn("Inkling 2 Mini NVMe KV cache disabled for {s} ({s})", .{ disk_dir, @errorName(e) });
++                        }
++                    } else {
++                        std.log.warn("Inkling 2 Mini NVMe KV cache disabled: paged host column layout inactive", .{});
++                    }
++                }
++            }
+         }
++    } else if (mini_disk.wantedDir() != null) {
++        std.log.warn("Inkling 2 Mini NVMe KV cache (TF_INKLING2_KV_DISK_DIR) requires TF_INKLING2_SHARED_KV=1 and TF_INKLING2_KV_HOST_GIB > 0", .{});
+     }
+     if (own.m.pages) |p| std.log.info("Inkling 2 Mini shared KV: whole caches on {d} MiB pages, {d} positions a page, {d:.2} GiB a full window, leased per request", .{ p.g.page_bytes >> 20, p.g.rowsPerPage(), gib(p.g.bytesAt(context)) });
+     const kv_desc: []const u8 = if (o.kv8 and !own.m.full_kv8) "mixed (sliding fp8, full bf16)" else if (o.kv8) "fp8" else "bf16";
+diff --git a/zig/src/families/inkling2/mini_snap.zig b/zig/src/families/inkling2/mini_snap.zig
+index c314df0..02d149f 100644
+--- a/zig/src/families/inkling2/mini_snap.zig
++++ b/zig/src/families/inkling2/mini_snap.zig
+@@ -14,6 +14,7 @@ pub const Saved = struct {
+     pages: ?mini_pages.Snapshot = null, // shared KV: the whole caches' pages through `at`, held by reference
+     host: ?[]u32 = null, // TF_INKLING2_KV_HOST_GIB: whole state blocks, or tail blocks when `host_cols != null`
+     host_cols: ?[]*mini_host.Col = null, // paged host KV: shared global columns [0..host_cols.len)
++    host_tail: ?*mini_host.Col = null, // refcounted wrapper for `host` tail blocks when NVMe disk cache is active
+     host_owned_from: u32 = 0, // columns [host_owned_from..) were newly allocated and charged to this state
+     host_col_blocks: u32 = 0, // blocks per shared column
+     arena: ?*mini_host.Arena = null, // the blocks' arena
+@@ -23,6 +24,7 @@ pub const Saved = struct {
+ 
+ const mini_pages = @import("mini_pages.zig");
+ const mini_host = @import("mini_host.zig");
++const mini_disk = @import("mini_disk.zig");
+ 
+ /// Positions a sliding ring keeps at `at`: a later row reads keys from its position - window + 1 on.
+ pub fn tail(window: usize, at: usize) usize {
+@@ -106,7 +108,7 @@ pub fn eachState(m: *const mm.Model, slot: usize, at: usize, whole: bool, ctx: a
+ /// tails, conv states: thousands, short) to `c.small`, each with its own running offset.
+ const host_col_rows: usize = 2048;
+ 
+-fn fullVisitCount(m: *const mm.Model) usize {
++pub fn fullVisitCount(m: *const mm.Model) usize {
+     var n: usize = 0;
+     for (m.w.plan.visits.slice()) |step| if (step.of(.full) != null) {
+         n += 1;
+@@ -114,12 +116,25 @@ fn fullVisitCount(m: *const mm.Model) usize {
+     return n;
+ }
+ 
+-fn hostColRows(m: *const mm.Model) usize {
++pub fn hostColRows(m: *const mm.Model) usize {
+     return if (m.full_kv8) host_col_rows else host_col_rows / 2;
+ }
+ 
++/// Exact payload bytes per shared host global-KV column (codes + optional fp8 scales), or null on fallback.
++pub fn hostColBytes(m: *const mm.Model) ?usize {
++    _ = pagedHostColBlocks(m) orelse return null;
++    const n_full = fullVisitCount(m);
++    const col_rows = hostColRows(m);
++    const code_bytes = n_full * 2 * mini_host.block;
++    if (m.full_kv8) {
++        const scale_bytes = col_rows * @as(usize, m.srow) * 4;
++        return code_bytes + n_full * 2 * scale_bytes;
++    }
++    return code_bytes;
++}
++
+ /// Blocks per shared host global-KV column (2,048 rows for fp8 + scales, 1,024 rows for bf16), or null on fallback.
+-fn pagedHostColBlocks(m: *const mm.Model) ?usize {
++pub fn pagedHostColBlocks(m: *const mm.Model) ?usize {
+     if (m.host == null or m.pages == null or !m.head_rows) return null;
+     const col_rows = hostColRows(m);
+     const rb = rowBytesFor(m, true);
+@@ -383,6 +398,11 @@ pub fn spare(m: *const mm.Model) u64 {
+ 
+ /// Copy `slot`'s state at `at` into new storage, queued on `s` behind the chunk that ends there.
+ pub fn save(gpa: std.mem.Allocator, m: *const mm.Model, s: cuda.Stream, slot: usize, at: u32) !*Saved {
++    return saveWithTokens(gpa, m, s, slot, at, null);
++}
++
++/// `save`, plus optional exact prefix `tokens[0..at]` for asynchronous persistent NVMe KV caching when enabled.
++pub fn saveWithTokens(gpa: std.mem.Allocator, m: *const mm.Model, s: cuda.Stream, slot: usize, at: u32, tokens: ?[]const u32) !*Saved {
+     if (at == 0 or at > m.context) return error.NotAtMark;
+     const k = try gpa.create(Saved);
+     errdefer gpa.destroy(k);
+@@ -429,9 +449,29 @@ pub fn save(gpa: std.mem.Allocator, m: *const mm.Model, s: cuda.Stream, slot: us
+                 try hostMoveFrom(m, s, slot, from_row, at, arena, tblocks, true);
+             }
+-            const dev_buf = try cuda.DeviceBuffer.alloc(m.d, 256);
++            var dev_buf = try cuda.DeviceBuffer.alloc(m.d, 256);
++            errdefer dev_buf.free();
++            const owned_from = arena.claimUnchargedCols(cols[0..reused]);
++            var tail_col: ?*mini_host.Col = null;
++            if (arena.disk) |disk| {
++                if (tokens) |toks| if (toks.len >= at) {
++                    const tc = try arena.createCol(tblocks);
++                    tail_col = tc;
++                    var disk_ev: ?cuda.Event = cuda.Event.init(m.d, false) catch null;
++                    if (disk_ev) |*ev| {
++                        const src_s = if (arena.async_dma and arena.copy_s != null) arena.copy_s.? else s;
++                        ev.record(src_s) catch {
++                            ev.deinit();
++                            disk_ev = null;
++                        };
++                    }
++                    if (disk_ev != null) {
++                        disk.enqueueSave(toks[0..at], at, cols, tc, tn[0] + tn[1], disk_ev);
++                    }
++                };
++            }
+             arena.setSlotCols(s, slot, cols) catch {};
+             if (arena.hot_slot) arena.setResident(slot, snap_id, at, cols) catch {};
+-            k.* = .{ .id = snap_id, .at = at, .visits = @intCast(m.w.plan.visits.len), .buf = dev_buf, .host = tblocks, .host_cols = cols, .host_owned_from = @intCast(reused), .host_col_blocks = @intCast(cb), .arena = arena, .ready_ev = ready_ev };
++            k.* = .{ .id = snap_id, .at = at, .visits = @intCast(m.w.plan.visits.len), .buf = dev_buf, .host = tblocks, .host_cols = cols, .host_tail = tail_col, .host_owned_from = @intCast(owned_from), .host_col_blocks = @intCast(cb), .arena = arena, .ready_ev = ready_ev };
+             return k;
+         }
+         // fallback: the whole state to pinned host blocks
+@@ -548,11 +588,94 @@ pub fn drop(gpa: std.mem.Allocator, s: cuda.Stream, k: *Saved) void {
+     }
+     if (k.pages) |sp| sp.deinit();
+     if (k.host_cols) |cols| k.arena.?.releaseSavedCols(cols, k.host_owned_from);
+-    if (k.host) |h| k.arena.?.give(h);
++    if (k.host_tail) |tc| {
++        k.arena.?.releaseCol(tc);
++    } else if (k.host) |h| k.arena.?.give(h);
+     k.buf.free();
+     gpa.destroy(k);
+ }
+ 
++/// Probe the persistent NVMe KV cache (when TF_INKLING2_KV_DISK_DIR is configured) for a prefix strictly longer
++/// than `min_at_exclusive` (and `< prompt.len`), read and SHA-256-verify its global `Col`s + tail directly into
++/// pinned host blocks, upload them into `slot`'s GPU VRAM, and register the `Col`s on `slot` for immediate reuse.
++/// Returns the restored token position `at`, or `0` on miss or any I/O / integrity error (falling back cleanly).
++pub fn restoreFromDisk(m: *mm.Model, s: cuda.Stream, slot: usize, prompt: []const u32, min_at_exclusive: u32) u32 {
++    return restoreFromDiskInner(m, s, slot, prompt, min_at_exclusive) catch 0;
++}
++
++fn restoreFromDiskInner(m: *mm.Model, s: cuda.Stream, slot: usize, prompt: []const u32, min_at_exclusive: u32) !u32 {
++    const p = m.pages orelse return 0;
++    const arena = m.host orelse return 0;
++    const disk = arena.disk orelse return 0;
++    const cb = pagedHostColBlocks(m) orelse return 0;
++    const t0 = std.Io.Clock.awake.now(disk.io).toNanoseconds();
++    const match = (try disk.findBestPrefix(prompt, min_at_exclusive, m.context)) orelse return 0;
++    defer match.deinit(disk.gpa);
++
++    const col_rows = hostColRows(m);
++    const n_cols = match.col_hashes.len;
++    const from_row = n_cols * col_rows;
++    const tn = splitBytesFrom(m, from_row, match.at);
++    const tail_bytes = tn[0] + tn[1];
++    const tb = std.math.divCeil(usize, tail_bytes, mini_host.block) catch return 0;
++    if (arena.freeCount() < n_cols * cb + tb) return 0;
++
++    const cols = try arena.gpa.alloc(*mini_host.Col, n_cols);
++    var filled: usize = 0;
++    errdefer arena.rollbackSaveCols(cols, filled);
++
++    for (0..n_cols) |ci| {
++        const cblocks = try arena.take(cb);
++        errdefer arena.give(cblocks);
++        disk.readColBlocks(match.col_hashes[ci], @intCast((ci + 1) * col_rows), cblocks) catch |e| {
++            std.log.warn("Inkling 2 Mini NVMe KV: col {d} read failed ({s}); falling back to prefill", .{ ci, @errorName(e) });
++            return e;
++        };
++        const col = try arena.createCol(cblocks);
++        col.uncharged = true;
++        cols[ci] = col;
++        filled += 1;
++    }
++
++    const tblocks = try arena.take(tb);
++    errdefer arena.give(tblocks);
++    // LIFO: drain any queued HtoD on `s` before releasing `tblocks` or `cols` on error.
++    errdefer s.synchronize() catch {};
++
++    disk.readTailBlocks(match.at, match.tail_hash, tail_bytes, tblocks) catch |e| {
++        std.log.warn("Inkling 2 Mini NVMe KV: tail at={d} read failed ({s}); falling back to prefill", .{ match.at, @errorName(e) });
++        return e;
++    };
++
++    // Upload verified cols + tail into GPU VRAM on `slot`.
++    m.promptForget(slot);
++    try arena.waitSlotSaveStream(s, slot);
++    p.markActive(slot);
++    const keep_need = @max(p.g.pagesFor(match.at), p.keep);
++    try p.releaseSlot(s, slot, keep_need);
++    try p.ensure(s, slot, 0, match.at);
++    try arena.waitStage(s);
++    for (cols, 0..) |col, ci| try colMove(m, s, slot, ci, arena, col.blocks, false);
++    try hostMoveFrom(m, s, slot, from_row, match.at, arena, tblocks, false);
++    // Wait for HtoD to finish before returning temporary `tblocks` to the pinned arena.
++    try s.synchronize();
++    arena.give(tblocks);
++
++    // Attach restored `cols` to `slot` so the next PromptCache save reuses them without GPU->Host DMA,
++    // then drop our local ref so `slot_cols` is the sole holder until claimed.
++    arena.setSlotCols(s, slot, cols) catch {};
++    if (arena.hot_slot) arena.setResident(slot, 0, match.at, cols) catch {};
++    for (cols) |col| arena.releaseCol(col);
++    arena.gpa.free(cols);
++
++    if (mini_disk.traceOn()) {
++        const ms = @as(f64, @floatFromInt(std.Io.Clock.awake.now(disk.io).toNanoseconds() - t0)) / 1e6;
++        const total_mb = @as(f64, @floatFromInt(n_cols * disk.col_bytes + tail_bytes)) / (1 << 20);
++        std.log.info("[kv-disk restore] slot={d} at={d}/{d} cols={d} bytes={d:.1}MiB ms={d:.1}", .{ slot, match.at, prompt.len, n_cols, total_mb, ms });
++    }
++    return match.at;
++}
++
+ test "a sliding ring keeps the window less one before the next row; short prompts all of theirs" {
+     try std.testing.expectEqual(@as(usize, 1023), tail(1024, 5000));
+     try std.testing.expectEqual(@as(usize, 300), tail(1024, 300));

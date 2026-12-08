@@ -1,0 +1,73 @@
+diff --git a/zig/src/server/chat.zig b/zig/src/server/chat.zig
+index 5b5fdee..57ea536 100644
+--- a/zig/src/server/chat.zig
++++ b/zig/src/server/chat.zig
+@@ -246,6 +246,14 @@ pub fn prepare(srv: *Server, cx: *Cx, input_in: Input, gone: anytype) Failure!Pr
+         if (repeated > 0 and srv.info.capability(.thinking_budget)) budget = if (budget > 0) @min(budget, @as(i64, repeated)) else repeated;
+         if (budget > 0 and !srv.info.capability(.thinking_budget))
+             return cx.refuse("thinking_budget is not supported by this native engine");
++        const think_off = if (effort) |e| (std.mem.eql(u8, e, "none") or (srv.off_effort != null and std.mem.eql(u8, e, srv.off_effort.?))) else false;
++        var auto_reserve: u32 = 0;
++        if (budget <= 0 and !think_off and autoThinkLandingOn() and srv.info.capability(.thinking_budget) and srv.think_close.len > 0) {
++            if (autoThinkLanding(request.max_tokens, autoAnswerReserve())) |auto| {
++                budget = @intCast(auto.budget);
++                auto_reserve = auto.reserve;
++            }
++        }
+         if (srv.think_close.len > 0) request.loop_guard = srv.config.loop_guard;
+         request.loop_stop = request.loop_guard and srv.config.loop_stop;
+         if ((budget > 0 or request.loop_guard) and srv.think_close.len > 0) {
+@@ -297,6 +305,10 @@ pub fn prepare(srv: *Server, cx: *Cx, input_in: Input, gone: anytype) Failure!Pr
+                 if (request.think_end == null) request.think_end = srv.think_close_end;
+             }
+         };
++        if (auto_reserve > 0 and srv.info.capability(.answer_limit) and request.answer_max == 0) {
++            request.answer_max = auto_reserve;
++            if (request.think_end == null) request.think_end = srv.think_close_end;
++        }
+         if (std.c.getenv("TF_INKLING2_ANSWER_TEMP") != null and srv.think_close_end != null) {
+             const effort_off = if (effort) |e| (std.mem.eql(u8, e, "none") or (srv.off_effort != null and std.mem.eql(u8, e, srv.off_effort.?))) else false;
+             if (!effort_off) {
+@@ -405,3 +417,42 @@ pub fn run(srv: *Server, cx: *Cx, input: Input, sink: ?Sink, gone: anytype) Fail
+ const Generation = @import("chat_generation.zig").Generation;
+ 
+ pub const deltaOf = reply_text.deltaOf;
++
++pub const AutoLanding = struct { budget: u32, reserve: u32 };
++
++/// TF_INKLING2_AUTO_THINK_LANDING=1: opt-in two-stage soft landing for OpenAI clients sending `max_tokens` without
++/// `thinking_budget`. Reserves `min(reserve_cfg, max_tokens / 4)` tokens when `max_tokens >= 1024`.
++pub fn autoThinkLanding(max_tokens: u32, reserve_cfg: u32) ?AutoLanding {
++    if (max_tokens < 1024) return null;
++    const quarter = max_tokens / 4;
++    const reserve = @max(@as(u32, 1), @min(reserve_cfg, quarter));
++    return .{ .budget = max_tokens - reserve, .reserve = reserve };
++}
++
++fn autoThinkLandingOn() bool {
++    const v = std.c.getenv("TF_INKLING2_AUTO_THINK_LANDING") orelse return false;
++    return v[0] == '1';
++}
++
++pub fn autoAnswerReserveFor(raw: ?[]const u8) u32 {
++    const text = raw orelse return 4096;
++    const parsed = std.fmt.parseInt(u32, std.mem.trim(u8, text, " \t\r\n"), 10) catch return 4096;
++    return if (parsed > 0) parsed else 4096;
++}
++
++fn autoAnswerReserve() u32 {
++    return autoAnswerReserveFor(if (std.c.getenv("TF_INKLING2_AUTO_ANSWER_RESERVE")) |v| std.mem.span(v) else null);
++}
++
++test "autoThinkLanding: clamps reserve to <= max_tokens/4 and requires max_tokens >= 1024" {
++    try std.testing.expectEqual(@as(?AutoLanding, null), autoThinkLanding(512, 4096));
++    try std.testing.expectEqual(@as(?AutoLanding, null), autoThinkLanding(1023, 4096));
++    try std.testing.expectEqual(@as(?AutoLanding, .{ .budget = 768, .reserve = 256 }), autoThinkLanding(1024, 4096));
++    try std.testing.expectEqual(@as(?AutoLanding, .{ .budget = 1536, .reserve = 512 }), autoThinkLanding(2048, 4096));
++    try std.testing.expectEqual(@as(?AutoLanding, .{ .budget = 12288, .reserve = 4096 }), autoThinkLanding(16384, 4096));
++    try std.testing.expectEqual(@as(?AutoLanding, .{ .budget = 28672, .reserve = 4096 }), autoThinkLanding(32768, 4096));
++    try std.testing.expectEqual(@as(?AutoLanding, .{ .budget = 14336, .reserve = 2048 }), autoThinkLanding(16384, 2048));
++    try std.testing.expectEqual(@as(u32, 4096), autoAnswerReserveFor(null));
++    try std.testing.expectEqual(@as(u32, 4096), autoAnswerReserveFor("0"));
++    try std.testing.expectEqual(@as(u32, 2048), autoAnswerReserveFor(" 2048 "));
++}

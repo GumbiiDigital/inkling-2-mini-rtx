@@ -1,0 +1,1035 @@
+diff --git a/zig/kernels/cuda/inkling2/ops.cu b/zig/kernels/cuda/inkling2/ops.cu
+index d0f030e..c5b9521 100644
+--- a/zig/kernels/cuda/inkling2/ops.cu
++++ b/zig/kernels/cuda/inkling2/ops.cu
+@@ -281,6 +281,32 @@ extern "C" __global__ void __launch_bounds__(256) tf_ink2_rowdot(const uint16_t*
+         static_cast<float*>(out)[row * J + j] = s;
+ }
+ 
++// Multi-row weight-reusing router dot (TF_INKLING2_MOE_V2): 1 warp CTA per output column j reads W[j] once for all
++// rows <= 16 in the exact same c = lane, lane + 32, ... order as tf_ink2_rowdot (bitwise identical under --fmad=false).
++extern "C" __global__ void __launch_bounds__(32) tf_ink2_rowdot_rows(const uint16_t* __restrict__ x,
++                                                                     const uint16_t* __restrict__ W,
++                                                                     float* __restrict__ out, int rows, int J, int C,
++                                                                     int act) {
++    const int lane = threadIdx.x;
++    const int j = blockIdx.x;
++    if (j >= J || rows > 16) return;
++    const uint16_t* wr = W + static_cast<size_t>(j) * C;
++    float s[16];
++#pragma unroll
++    for (int r = 0; r < 16; ++r) s[r] = 0.0f;
++    for (int c = lane; c < C; c += 32) {
++        const float wv = bf(wr[c]);
++        for (int r = 0; r < rows; ++r) s[r] += bf(x[static_cast<size_t>(r) * C + c]) * wv;
++    }
++    for (int r = 0; r < rows; ++r) {
++        float v = warpSum(s[r]);
++        if (lane == 0) {
++            if (act == 1) v = 1.0f / (1.0f + expf(-v));
++            out[static_cast<size_t>(r) * J + j] = v;
++        }
++    }
++}
++
+ // Router picks per row: top-K of score + bias (ties to the lower id), weights score / sum(scores) * scale (fp32).
+ extern "C" __global__ void __launch_bounds__(512) tf_ink2_topk(const float* __restrict__ scores, const float* __restrict__ bias,
+                                                               int* __restrict__ pick, float* __restrict__ wts, int E, int K,
+@@ -377,6 +403,110 @@ extern "C" __global__ void __launch_bounds__(128) tf_ink2_topk_warp(const float*
+     }
+ }
+ 
++// Fused decode router top-k + expert plan (TF_INKLING2_MOE_V2): single 256-thread CTA for rows <= 16, E <= 256,
++// K <= 32, P = rows * K <= 256, T = 16; eliminates 48 serial dependent plan_kernel launches/step (bitwise identical).
++extern "C" __global__ void __launch_bounds__(256) tf_ink2_topk_plan(const float* __restrict__ scores,
++                                                                    const float* __restrict__ bias,
++                                                                    int* __restrict__ pick, float* __restrict__ wts,
++                                                                    int* __restrict__ members, int* __restrict__ items,
++                                                                    int* __restrict__ counts, int rows, int E, int K,
++                                                                    float scale, int T) {
++    __shared__ int pk[256];
++    __shared__ int cnt[256];
++    __shared__ int off[256];
++    __shared__ int wsum[3][8];
++    const int tid = threadIdx.x, lane = tid & 31, warp = tid >> 5;
++    cnt[tid] = 0;
++    __syncthreads();
++    for (int row = warp; row < rows; row += 8) {
++        float sel[8];
++#pragma unroll
++        for (int i = 0; i < 8; ++i) {
++            const int e = lane + i * 32;
++            sel[i] = e < E ? scores[static_cast<size_t>(row) * E + e] + bias[e] : -INFINITY;
++        }
++        float t = 0.0f;
++        float chosen = 0.0f;
++        int chosen_id = 0;
++        for (int k = 0; k < K; ++k) {
++            float v = -INFINITY;
++            int id = 0x7fffffff;
++#pragma unroll
++            for (int i = 0; i < 8; ++i) {
++                const int e = lane + i * 32;
++                if (e < E && (sel[i] > v || (sel[i] == v && e < id))) { v = sel[i]; id = e; }
++            }
++            for (int o = 16; o > 0; o >>= 1) {
++                const float ov = __shfl_xor_sync(0xffffffffu, v, o);
++                const int oi = __shfl_xor_sync(0xffffffffu, id, o);
++                if (ov > v || (ov == v && oi < id)) { v = ov; id = oi; }
++            }
++            const float sc = scores[static_cast<size_t>(row) * E + id];
++            if (lane == k) { chosen = sc; chosen_id = id; }
++            t += sc;
++#pragma unroll
++            for (int i = 0; i < 8; ++i)
++                if (lane + i * 32 == id) sel[i] = -INFINITY;
++        }
++        if (lane < K) {
++            const int p = row * K + lane;
++            pick[p] = chosen_id;
++            wts[p] = chosen / (t + 1e-20f) * scale;
++            pk[p] = chosen_id;
++            atomicAdd(&cnt[chosen_id], 1);
++        }
++    }
++    __syncthreads();
++    const int c = tid < E ? cnt[tid] : 0;
++    const int tiles = c > 0 ? (c + T - 1) / T : 0;
++    int a = c, b = tiles, u = c > 0 ? 1 : 0;
++#pragma unroll
++    for (int o = 1; o < 32; o <<= 1) {
++        const int wa = __shfl_up_sync(0xffffffffu, a, o);
++        const int wb = __shfl_up_sync(0xffffffffu, b, o);
++        const int wu = __shfl_up_sync(0xffffffffu, u, o);
++        if (lane >= o) { a += wa; b += wb; u += wu; }
++    }
++    if (lane == 31) { wsum[0][warp] = a; wsum[1][warp] = b; wsum[2][warp] = u; }
++    __syncthreads();
++    if (warp == 0) {
++#pragma unroll
++        for (int s = 0; s < 3; ++s) {
++            int v = lane < 8 ? wsum[s][lane] : 0;
++#pragma unroll
++            for (int o = 1; o < 8; o <<= 1) {
++                const int up = __shfl_up_sync(0xffffffffu, v, o);
++                if (lane >= o) v += up;
++            }
++            if (lane < 8) wsum[s][lane] = v;
++        }
++    }
++    __syncthreads();
++    const int o = (warp ? wsum[0][warp - 1] : 0) + a - c;
++    const int ioff = (warp ? wsum[1][warp - 1] : 0) + b - tiles;
++    if (tid == 0) {
++        counts[0] = wsum[1][7];
++        counts[1] = wsum[2][7];
++    }
++    if (tid < E) {
++        off[tid] = o;
++        for (int j = 0; j < tiles; ++j) {
++            int* it = items + 3 * (ioff + j);
++            it[0] = tid;
++            it[1] = o + T * j;
++            it[2] = min(T, c - T * j);
++        }
++    }
++    __syncthreads();
++    const int P = rows * K;
++    if (tid < P) {
++        const int e = pk[tid];
++        int rank = 0;
++        for (int q = 0; q < tid; ++q) rank += (pk[q] == e);
++        members[off[e] + rank] = tid;
++    }
++}
++
+ // The shared gate/up epilogue with Inkling's softcapped SwiGLU: gcap tanh(g/gcap) sigmoid(g) ucap tanh(u/ucap).
+ struct GateUpArgs {
+     const float* z;      // [(mat * sk + split) * P + p] * N + col
+diff --git a/zig/kernels/cuda/moe_glue.cu b/zig/kernels/cuda/moe_glue.cu
+index a2a12be..7dbce88 100644
+--- a/zig/kernels/cuda/moe_glue.cu
++++ b/zig/kernels/cuda/moe_glue.cu
+@@ -326,3 +326,38 @@ extern "C" __global__ void __launch_bounds__(NT) tf_moe_combine(const void* y, i
+         store(out, out_kind, r * dims + d, acc);
+     }
+ }
++
++
++// High-occupancy vectorized fp32->bf16 combine (TF_INKLING2_MOE_V2): 1 warp (32 threads) x 2 cols/thread = 64 cols/CTA,
++// raising SM120 CTA count 4x (252 CTAs at B=7 vs 63) with float2 reads and __nv_bfloat162 stores, identical __fmaf_rn order.
++extern "C" __global__ void __launch_bounds__(32) tf_moe_combine_f32_bf16_v2(const float* __restrict__ y,
++                                                                          const float* __restrict__ w,
++                                                                          __nv_bfloat16* __restrict__ out,
++                                                                          int slots, int dims) {
++    const int64_t r = blockIdx.x;
++    const int d0 = (blockIdx.y * 32 + threadIdx.x) * 2;
++    if (d0 + 1 >= dims) return;
++    float acc0 = 0.f, acc1 = 0.f;
++    int k = 0;
++    for (; k + 8 <= slots; k += 8) {
++        float2 v[8];
++        float wk[8];
++#pragma unroll
++        for (int i = 0; i < 8; ++i) {
++            v[i] = *reinterpret_cast<const float2*>(y + (r * slots + k + i) * dims + d0);
++            wk[i] = w[r * slots + k + i];
++        }
++#pragma unroll
++        for (int i = 0; i < 8; ++i) {
++            acc0 = __fmaf_rn(wk[i], v[i].x, acc0);
++            acc1 = __fmaf_rn(wk[i], v[i].y, acc1);
++        }
++    }
++    for (; k < slots; ++k) {
++        const float2 v = *reinterpret_cast<const float2*>(y + (r * slots + k) * dims + d0);
++        const float wk = w[r * slots + k];
++        acc0 = __fmaf_rn(wk, v.x, acc0);
++        acc1 = __fmaf_rn(wk, v.y, acc1);
++    }
++    *reinterpret_cast<__nv_bfloat162*>(out + r * dims + d0) = __floats2bfloat162_rn(acc0, acc1);
++}
+diff --git a/zig/kernels/cuda/nvfp4_experts.cu b/zig/kernels/cuda/nvfp4_experts.cu
+index 81ea1c4..7adced6 100644
+--- a/zig/kernels/cuda/nvfp4_experts.cu
++++ b/zig/kernels/cuda/nvfp4_experts.cu
+@@ -3,6 +3,7 @@
+ #include <cuda_bf16.h>
+ #include <cuda_fp8.h>
+ #include <stdint.h>
++#include <type_traits>
+ 
+ #include "experts.cuh"
+ #include "common/fp_pairs.cuh"
+@@ -921,6 +922,375 @@ __device__ __forceinline__ void prompt_body_tc_q8(const uint8_t* __restrict__ xc
+ 
+ #include "nvfp4_moe_v3.cuh"
+ 
++// SM120 zero-SMEM register-ring decode kernels (TF_INKLING2_MOE_V2):
++// Eliminates the 25-35 KiB static shared-memory Ring that caps SM120 occupancy at 1-2 CTAs/SM, specializes cnt <= 8
++// (halving accumulator registers and dropping x1 loads), and launches 2-warp non-persistent grids to eliminate wave-tail
++// load imbalance while pairing half-tile warps (jh=0,1) in the same CTA for L1 cacheline sharing.
++template <int M, typename Word, bool HI>
++struct RegStage;
++
++template <int M, typename Word>
++struct RegStage<M, Word, true> {
++  Word w[M];
++  typename std::conditional<sizeof(Word) == 8, uint2, uint4>::type s[M];
++  uint2 xa[2], xb[2];
++};
++
++template <int M, typename Word>
++struct RegStage<M, Word, false> {
++  Word w[M];
++  typename std::conditional<sizeof(Word) == 8, uint2, uint4>::type s[M];
++  uint2 xa[2];
++};
++
++template <int M, typename Word, bool HI, int D = 2>
++struct RegRing {
++  __device__ __forceinline__ void load(RegStage<M, Word, HI>& st, int g, int lane, int t, int jh, const uint4* blk,
++                                       const __nv_bfloat16* x0, const __nv_bfloat16* x1, bool v0, bool v1) {
++    const uint4* b = blk + (size_t)g * (M * BLOCK4);
++#pragma unroll
++    for (int m = 0; m < M; ++m) {
++      if constexpr (sizeof(Word) == 16) {
++        st.w[m] = tf_common::ld_nc(b + m * BLOCK4 + lane);
++        st.s[m] = tf_common::ld_nc(b + m * BLOCK4 + 32 + t);
++      } else {
++        // Paired half-tile: warp 0 (jh=0) and warp 1 (jh=1) in the same CTA read adjacent uint2 halves of the same
++        // 512-byte cache line and the same scale word, so __ldg keeps both in SM L1 cache.
++        st.w[m] = __ldg(reinterpret_cast<const uint2*>(b + m * BLOCK4 + lane) + jh);
++        const uint4 sv = __ldg(b + m * BLOCK4 + 32 + t);
++        st.s[m] = make_uint2(jh ? sv.y : sv.x, jh ? sv.w : sv.z);
++      }
++    }
++    const uint2 zero = make_uint2(0u, 0u);
++    const int k0 = g * 32 + 4 * t;
++#pragma unroll
++    for (int h = 0; h < 2; ++h) {
++      st.xa[h] = v0 ? __ldg(reinterpret_cast<const uint2*>(x0 + k0 + 16 * h)) : zero;
++      if constexpr (HI) st.xb[h] = v1 ? __ldg(reinterpret_cast<const uint2*>(x1 + k0 + 16 * h)) : zero;
++    }
++  }
++
++  template <typename Sum>
++  __device__ __forceinline__ void run(int KG, int lane, int t, int jh, const uint4* blk, const __nv_bfloat16* x0,
++                                      const __nv_bfloat16* x1, bool v0, bool v1, Sum sum) {
++    RegStage<M, Word, HI> st[D];
++#pragma unroll
++    for (int d = 0; d < D; ++d)
++      if (d < KG) load(st[d], d, lane, t, jh, blk, x0, x1, v0, v1);
++    for (int g0 = 0; g0 < KG; g0 += D) {
++#pragma unroll
++      for (int d = 0; d < D; ++d) {
++        const int g = g0 + d;
++        if (g < KG) {
++          sum(st[d]);
++          if (g + D < KG) load(st[d], g + D, lane, t, jh, blk, x0, x1, v0, v1);
++        }
++      }
++    }
++  }
++};
++
++template <int M, bool NATIVE, bool HI>
++__device__ __forceinline__ void compute_stage_reg(float (&acc)[M][NTW][HI ? 4 : 2],
++                                                  const RegStage<M, uint4, HI>& st, bool hi) {
++#if TF_FP_NATIVE
++  if constexpr (NATIVE) {
++#pragma unroll
++    for (int m = 0; m < M; ++m)
++#pragma unroll
++      for (int j = 0; j < NTW; ++j) {
++        const uint32_t word = comp(st.w[m], j);
++        const uint32_t lo = word & 0x0F0F0F0Fu, hi_n = (word >> 4) & 0x0F0F0F0Fu;
++        const uint32_t x = lo | (lo >> 12), y = hi_n | (hi_n >> 12);
++        const int sh = (j & 1) * 16;
++        auto& a = acc[m][j];
++#pragma unroll
++        for (int h = 0; h < 2; ++h) {
++          const uint32_t b0 = tf_common::e2m1x2(h ? x >> 8 : x);
++          const uint32_t b1 = tf_common::e2m1x2(h ? y >> 8 : y);
++          float p[4] = {0.f, 0.f, 0.f, 0.f};
++          uint32_t a1 = 0u, a3 = 0u;
++          if constexpr (HI) { a1 = st.xb[h].x; a3 = st.xb[h].y; }
++          mma(p, st.xa[h].x, a1, st.xa[h].y, a3, b0, b1);
++          const uint32_t sw = comp(st.s[m], 2 * h + (j >> 1));
++          const uint32_t sp = tf_common::e4m3x2(sw >> sh);
++          const float s0 = __uint_as_float((sp & 0xFFFFu) << 16);
++          const float s1 = __uint_as_float(sp & 0xFFFF0000u);
++          a[0] = fmaf(p[0], s0, a[0]);
++          a[1] = fmaf(p[1], s1, a[1]);
++          if constexpr (HI) {
++            if (hi) {
++              a[2] = fmaf(p[2], s0, a[2]);
++              a[3] = fmaf(p[3], s1, a[3]);
++            }
++          }
++        }
++      }
++  } else
++#endif
++  {
++#pragma unroll
++    for (int m = 0; m < M; ++m)
++#pragma unroll
++      for (int h = 0; h < 2; ++h) {
++        const uint32_t a0 = st.xa[h].x, a2 = st.xa[h].y;
++        uint32_t a1 = 0u, a3 = 0u;
++        if constexpr (HI) { a1 = st.xb[h].x; a3 = st.xb[h].y; }
++#pragma unroll
++        for (int j = 0; j < NTW; ++j) {
++          const uint32_t word = comp(st.w[m], j);
++          float p[4] = {0.f, 0.f, 0.f, 0.f};
++          mma(p, a0, a1, a2, a3, fp4pair(word, 8 * h), fp4pair(word, 8 * h + 4));
++          const uint32_t sw = comp(st.s[m], 2 * h + (j >> 1));
++          const int sh = (j & 1) * 16;
++          const float s0 = e4m3f((sw >> sh) & 0xFFu), s1 = e4m3f((sw >> (sh + 8)) & 0xFFu);
++          auto& a = acc[m][j];
++          a[0] = fmaf(p[0], s0, a[0]);
++          a[1] = fmaf(p[1], s1, a[1]);
++          if constexpr (HI) {
++            if (hi) {
++              a[2] = fmaf(p[2], s0, a[2]);
++              a[3] = fmaf(p[3], s1, a[3]);
++            }
++          }
++        }
++      }
++  }
++}
++
++template <int M, bool NATIVE, bool HI>
++__device__ __forceinline__ void compute_half_reg(float (&acc)[M][2][HI ? 4 : 2],
++                                                 const RegStage<M, uint2, HI>& st, bool hi) {
++#if TF_FP_NATIVE
++  if constexpr (NATIVE) {
++#pragma unroll
++    for (int m = 0; m < M; ++m)
++#pragma unroll
++      for (int jj = 0; jj < 2; ++jj) {
++        const uint32_t word = jj ? st.w[m].y : st.w[m].x;
++        const uint32_t lo = word & 0x0F0F0F0Fu, hi_n = (word >> 4) & 0x0F0F0F0Fu;
++        const uint32_t x = lo | (lo >> 12), y = hi_n | (hi_n >> 12);
++        const int sh = jj * 16;
++        auto& a = acc[m][jj];
++#pragma unroll
++        for (int h = 0; h < 2; ++h) {
++          const uint32_t b0 = tf_common::e2m1x2(h ? x >> 8 : x);
++          const uint32_t b1 = tf_common::e2m1x2(h ? y >> 8 : y);
++          float p[4] = {0.f, 0.f, 0.f, 0.f};
++          uint32_t a1 = 0u, a3 = 0u;
++          if constexpr (HI) { a1 = st.xb[h].x; a3 = st.xb[h].y; }
++          mma(p, st.xa[h].x, a1, st.xa[h].y, a3, b0, b1);
++          const uint32_t sw = h == 0 ? st.s[m].x : st.s[m].y;
++          const uint32_t sp = tf_common::e4m3x2(sw >> sh);
++          const float s0 = __uint_as_float((sp & 0xFFFFu) << 16);
++          const float s1 = __uint_as_float(sp & 0xFFFF0000u);
++          a[0] = fmaf(p[0], s0, a[0]);
++          a[1] = fmaf(p[1], s1, a[1]);
++          if constexpr (HI) {
++            if (hi) {
++              a[2] = fmaf(p[2], s0, a[2]);
++              a[3] = fmaf(p[3], s1, a[3]);
++            }
++          }
++        }
++      }
++  } else
++#endif
++  {
++#pragma unroll
++    for (int m = 0; m < M; ++m)
++#pragma unroll
++      for (int h = 0; h < 2; ++h) {
++        const uint32_t a0 = st.xa[h].x, a2 = st.xa[h].y;
++        uint32_t a1 = 0u, a3 = 0u;
++        if constexpr (HI) { a1 = st.xb[h].x; a3 = st.xb[h].y; }
++        const uint32_t sw = h == 0 ? st.s[m].x : st.s[m].y;
++#pragma unroll
++        for (int jj = 0; jj < 2; ++jj) {
++          const uint32_t word = jj ? st.w[m].y : st.w[m].x;
++          float p[4] = {0.f, 0.f, 0.f, 0.f};
++          mma(p, a0, a1, a2, a3, fp4pair(word, 8 * h), fp4pair(word, 8 * h + 4));
++          const int sh = jj * 16;
++          const float s0 = e4m3f((sw >> sh) & 0xFFu), s1 = e4m3f((sw >> (sh + 8)) & 0xFFu);
++          auto& a = acc[m][jj];
++          a[0] = fmaf(p[0], s0, a[0]);
++          a[1] = fmaf(p[1], s1, a[1]);
++          if constexpr (HI) {
++            if (hi) {
++              a[2] = fmaf(p[2], s0, a[2]);
++              a[3] = fmaf(p[3], s1, a[3]);
++            }
++          }
++        }
++      }
++  }
++}
++
++template <int EPI, int M, int TILES, bool HI>
++__device__ __forceinline__ void epilogue_reg(const float (&acc)[M][TILES][HI ? 4 : 2], void* out, int N, int col0,
++                                             int pr0, int pr1, bool v0, bool v1, float limit, float limit2) {
++  constexpr int NH = HI ? 2 : 1;
++#pragma unroll
++  for (int h = 0; h < NH; ++h) {
++    if (!(h ? v1 : v0)) continue;
++    const size_t row = (size_t)(h ? pr1 : pr0) * N;
++#pragma unroll
++    for (int j = 0; j < TILES; ++j) {
++      const int col = col0 + 8 * j;
++      const float a0 = acc[0][j][2 * h], a1 = acc[0][j][2 * h + 1];
++      if constexpr (EPI == 0) {
++        *reinterpret_cast<float2*>(reinterpret_cast<float*>(out) + row + col) = make_float2(a0, a1);
++      } else {
++        float o0, o1;
++        if constexpr (EPI == 4) {
++          if (limit2 < 0.f) {
++            o0 = softcap_swiglu(bf(a0), bf(acc[M - 1][j][2 * h]), limit, -limit2);
++            o1 = softcap_swiglu(bf(a1), bf(acc[M - 1][j][2 * h + 1]), limit, -limit2);
++          } else {
++            o0 = softcap_swiglu(a0, acc[M - 1][j][2 * h], limit, limit2);
++            o1 = softcap_swiglu(a1, acc[M - 1][j][2 * h + 1], limit, limit2);
++          }
++        } else {
++          o0 = a0;
++          o1 = a1;
++        }
++        *reinterpret_cast<__nv_bfloat162*>(reinterpret_cast<__nv_bfloat16*>(out) + row + col) =
++            __floats2bfloat162_rn(o0, o1);
++      }
++    }
++  }
++}
++
++template <int M, int EPI, bool NATIVE>
++__device__ __forceinline__ void unit_full_v2(const __nv_bfloat16* __restrict__ X, int x_stride, int slots,
++                                             const uint4* __restrict__ W, const float* __restrict__ scale, int KG,
++                                             int NB, const int* __restrict__ items, const int* __restrict__ counts,
++                                             const int* __restrict__ members, void* __restrict__ out, int N,
++                                             float limit, int skip, float limit2) {
++  const int lane = threadIdx.x & 31, gq = lane >> 2, t = lane & 3, wi = threadIdx.x >> 5;
++  const int unit = blockIdx.x * 2 + wi;
++  if (unit >= __ldg(counts) * NB) return;
++  const int it = unit / NB, cb = unit - it * NB;
++  const int e = __ldg(items + 3 * it), first = __ldg(items + 3 * it + 1), cnt = __ldg(items + 3 * it + 2);
++  if (e == skip) return;
++  const uint4* blk = W + ((size_t)e * NB + cb) * (size_t)KG * (M * BLOCK4);
++  if (cnt <= 8) {
++    const bool v0 = gq < cnt;
++    const int pr0 = v0 ? __ldg(members + first + gq) : 0;
++    const int x0r = slots ? pr0 / slots : pr0;
++    const __nv_bfloat16* x0 = X + (size_t)x0r * x_stride;
++    float acc[M][NTW][2];
++#pragma unroll
++    for (int m = 0; m < M; ++m)
++#pragma unroll
++      for (int j = 0; j < NTW; ++j) acc[m][j][0] = acc[m][j][1] = 0.f;
++    RegRing<M, uint4, false, 2> ring;
++    ring.run(KG, lane, t, 0, blk, x0, x0, v0, false,
++             [&](const RegStage<M, uint4, false>& st) { compute_stage_reg<M, NATIVE, false>(acc, st, false); });
++#pragma unroll
++    for (int m = 0; m < M; ++m) {
++      const float g = __ldg(scale + e * M + m);
++#pragma unroll
++      for (int j = 0; j < NTW; ++j) {
++        acc[m][j][0] *= g;
++        acc[m][j][1] *= g;
++      }
++    }
++    epilogue_reg<EPI, M, NTW, false>(acc, out, N, cb * COLS + 2 * t, pr0, 0, v0, false, limit, limit2);
++    return;
++  }
++  for (int r0 = 0; r0 < cnt; r0 += 16) {
++    const bool v0 = r0 + gq < cnt, v1 = r0 + gq + 8 < cnt;
++    const int pr0 = v0 ? __ldg(members + first + r0 + gq) : 0;
++    const int pr1 = v1 ? __ldg(members + first + r0 + gq + 8) : 0;
++    const int x0r = slots ? pr0 / slots : pr0, x1r = slots ? pr1 / slots : pr1;
++    const __nv_bfloat16* x0 = X + (size_t)x0r * x_stride;
++    const __nv_bfloat16* x1 = X + (size_t)x1r * x_stride;
++    float acc[M][NTW][4];
++#pragma unroll
++    for (int m = 0; m < M; ++m)
++#pragma unroll
++      for (int j = 0; j < NTW; ++j) acc[m][j][0] = acc[m][j][1] = acc[m][j][2] = acc[m][j][3] = 0.f;
++    RegRing<M, uint4, true, 2> ring;
++    ring.run(KG, lane, t, 0, blk, x0, x1, v0, v1,
++             [&](const RegStage<M, uint4, true>& st) { compute_stage_reg<M, NATIVE, true>(acc, st, v1); });
++#pragma unroll
++    for (int m = 0; m < M; ++m) {
++      const float g = __ldg(scale + e * M + m);
++#pragma unroll
++      for (int j = 0; j < NTW; ++j)
++#pragma unroll
++        for (int q = 0; q < 4; ++q) acc[m][j][q] *= g;
++    }
++    epilogue_reg<EPI, M, NTW, true>(acc, out, N, cb * COLS + 2 * t, pr0, pr1, v0, v1, limit, limit2);
++  }
++}
++
++template <int M, int EPI, bool NATIVE>
++__device__ __forceinline__ void half_paired_v2(const __nv_bfloat16* __restrict__ X, int x_stride, int slots,
++                                               const uint4* __restrict__ W, const float* __restrict__ scale, int KG,
++                                               int NB, const int* __restrict__ items, const int* __restrict__ counts,
++                                               const int* __restrict__ members, void* __restrict__ out, int N,
++                                               float limit, int skip, float limit2) {
++  const int blk_id = blockIdx.x;
++  if (blk_id >= __ldg(counts) * NB) return;
++  const int lane = threadIdx.x & 31, gq = lane >> 2, t = lane & 3, jh = threadIdx.x >> 5;
++  const int it = blk_id / NB, cb = blk_id - it * NB;
++  const int e = __ldg(items + 3 * it), first = __ldg(items + 3 * it + 1), cnt = __ldg(items + 3 * it + 2);
++  if (e == skip) return;
++  const uint4* blk = W + ((size_t)e * NB + cb) * (size_t)KG * (M * BLOCK4);
++  if (cnt <= 8) {
++    const bool v0 = gq < cnt;
++    const int pr0 = v0 ? __ldg(members + first + gq) : 0;
++    const int x0r = slots ? pr0 / slots : pr0;
++    const __nv_bfloat16* x0 = X + (size_t)x0r * x_stride;
++    float acc[M][2][2];
++#pragma unroll
++    for (int m = 0; m < M; ++m)
++#pragma unroll
++      for (int j = 0; j < 2; ++j) acc[m][j][0] = acc[m][j][1] = 0.f;
++    RegRing<M, uint2, false, 2> ring;
++    ring.run(KG, lane, t, jh, blk, x0, x0, v0, false,
++             [&](const RegStage<M, uint2, false>& st) { compute_half_reg<M, NATIVE, false>(acc, st, false); });
++#pragma unroll
++    for (int m = 0; m < M; ++m) {
++      const float g = __ldg(scale + e * M + m);
++#pragma unroll
++      for (int j = 0; j < 2; ++j) {
++        acc[m][j][0] *= g;
++        acc[m][j][1] *= g;
++      }
++    }
++    epilogue_reg<EPI, M, 2, false>(acc, out, N, cb * COLS + 16 * jh + 2 * t, pr0, 0, v0, false, limit, limit2);
++    return;
++  }
++  for (int r0 = 0; r0 < cnt; r0 += 16) {
++    const bool v0 = r0 + gq < cnt, v1 = r0 + gq + 8 < cnt;
++    const int pr0 = v0 ? __ldg(members + first + r0 + gq) : 0;
++    const int pr1 = v1 ? __ldg(members + first + r0 + gq + 8) : 0;
++    const int x0r = slots ? pr0 / slots : pr0, x1r = slots ? pr1 / slots : pr1;
++    const __nv_bfloat16* x0 = X + (size_t)x0r * x_stride;
++    const __nv_bfloat16* x1 = X + (size_t)x1r * x_stride;
++    float acc[M][2][4];
++#pragma unroll
++    for (int m = 0; m < M; ++m)
++#pragma unroll
++      for (int j = 0; j < 2; ++j) acc[m][j][0] = acc[m][j][1] = acc[m][j][2] = acc[m][j][3] = 0.f;
++    RegRing<M, uint2, true, 2> ring;
++    ring.run(KG, lane, t, jh, blk, x0, x1, v0, v1,
++             [&](const RegStage<M, uint2, true>& st) { compute_half_reg<M, NATIVE, true>(acc, st, v1); });
++#pragma unroll
++    for (int m = 0; m < M; ++m) {
++      const float g = __ldg(scale + e * M + m);
++#pragma unroll
++      for (int j = 0; j < 2; ++j)
++#pragma unroll
++        for (int q = 0; q < 4; ++q) acc[m][j][q] *= g;
++    }
++    epilogue_reg<EPI, M, 2, true>(acc, out, N, cb * COLS + 16 * jh + 2 * t, pr0, pr1, v0, v1, limit, limit2);
++  }
++}
++
+ }  // namespace tf_nvfp4_experts
+ 
+ // Pre-quantize BF16 rows [M, K] into NVFP4 codes [M, K/2] and UE4M3 scales [M, K/16] (one thread per 16-value block).
+@@ -1157,3 +1527,60 @@ extern "C" __global__ void __launch_bounds__(128)
+   tf_nvfp4_experts::half_body<1, 0, 4, true>(X, x_stride, slots, W, scale, KG, NB, items, counts, members, out, N,
+                                              limit, skip, 0.f);
+ }
++
++// SM120 zero-SMEM non-persistent decode kernels (TF_INKLING2_MOE_V2): bit-identical to tf_nvfp4_softcap[_nat] and
++// tf_nvfp4_down_f32[_nat].
++extern "C" __global__ void __launch_bounds__(64)
++    tf_nvfp4_softcap_v2(const __nv_bfloat16* __restrict__ X, int x_stride, int slots, const uint4* __restrict__ W,
++                        const float* __restrict__ scale, int KG, int NB, const int* __restrict__ items,
++                        const int* __restrict__ counts, const int* __restrict__ members, void* __restrict__ out, int N,
++                        float gate_cap, float up_cap, int skip) {
++  tf_nvfp4_experts::unit_full_v2<2, 4, false>(X, x_stride, slots, W, scale, KG, NB, items, counts, members, out, N,
++                                              gate_cap, skip, up_cap);
++}
++
++extern "C" __global__ void __launch_bounds__(64)
++    tf_nvfp4_softcap_v2_nat(const __nv_bfloat16* __restrict__ X, int x_stride, int slots, const uint4* __restrict__ W,
++                            const float* __restrict__ scale, int KG, int NB, const int* __restrict__ items,
++                            const int* __restrict__ counts, const int* __restrict__ members, void* __restrict__ out,
++                            int N, float gate_cap, float up_cap, int skip) {
++  tf_nvfp4_experts::unit_full_v2<2, 4, true>(X, x_stride, slots, W, scale, KG, NB, items, counts, members, out, N,
++                                             gate_cap, skip, up_cap);
++}
++
++extern "C" __global__ void __launch_bounds__(64)
++    tf_nvfp4_softcap_half_v2(const __nv_bfloat16* __restrict__ X, int x_stride, int slots, const uint4* __restrict__ W,
++                             const float* __restrict__ scale, int KG, int NB, const int* __restrict__ items,
++                             const int* __restrict__ counts, const int* __restrict__ members, void* __restrict__ out,
++                             int N, float gate_cap, float up_cap, int skip) {
++  tf_nvfp4_experts::half_paired_v2<2, 4, false>(X, x_stride, slots, W, scale, KG, NB, items, counts, members, out, N,
++                                                gate_cap, skip, up_cap);
++}
++
++extern "C" __global__ void __launch_bounds__(64)
++    tf_nvfp4_softcap_half_v2_nat(const __nv_bfloat16* __restrict__ X, int x_stride, int slots,
++                                 const uint4* __restrict__ W, const float* __restrict__ scale, int KG, int NB,
++                                 const int* __restrict__ items, const int* __restrict__ counts,
++                                 const int* __restrict__ members, void* __restrict__ out, int N, float gate_cap,
++                                 float up_cap, int skip) {
++  tf_nvfp4_experts::half_paired_v2<2, 4, true>(X, x_stride, slots, W, scale, KG, NB, items, counts, members, out, N,
++                                               gate_cap, skip, up_cap);
++}
++
++extern "C" __global__ void __launch_bounds__(64)
++    tf_nvfp4_down_f32_v2(const __nv_bfloat16* __restrict__ X, int x_stride, int slots, const uint4* __restrict__ W,
++                         const float* __restrict__ scale, int KG, int NB, const int* __restrict__ items,
++                         const int* __restrict__ counts, const int* __restrict__ members, void* __restrict__ out,
++                         int N, float limit, int skip) {
++  tf_nvfp4_experts::unit_full_v2<1, 0, false>(X, x_stride, slots, W, scale, KG, NB, items, counts, members, out, N,
++                                              limit, skip, 0.f);
++}
++
++extern "C" __global__ void __launch_bounds__(64)
++    tf_nvfp4_down_f32_v2_nat(const __nv_bfloat16* __restrict__ X, int x_stride, int slots, const uint4* __restrict__ W,
++                             const float* __restrict__ scale, int KG, int NB, const int* __restrict__ items,
++                             const int* __restrict__ counts, const int* __restrict__ members, void* __restrict__ out,
++                             int N, float limit, int skip) {
++  tf_nvfp4_experts::unit_full_v2<1, 0, true>(X, x_stride, slots, W, scale, KG, NB, items, counts, members, out, N,
++                                             limit, skip, 0.f);
++}
+diff --git a/zig/src/cuda/experts.zig b/zig/src/cuda/experts.zig
+index bcb1eb2..1a1aed2 100644
+--- a/zig/src/cuda/experts.zig
++++ b/zig/src/cuda/experts.zig
+@@ -361,6 +361,9 @@ pub const Nvfp4Experts = struct {
+     fact_fns: [2]Function, // the decode form's sums on prompt tiles: SwiGLU gate-up, fp32 down
+     softcap: mx.Softcap = .{}, // Inkling's soft-capped SwiGLU gate-up, decode and prompt (experts_mx.zig)
+     warps: usize = 4,
++    sms: usize = 0,
++    v2_mode: u8 = 0, // TF_INKLING2_MOE_V2: 0 off, 1 auto (SM120+), 2 force paired half up, 3 force full up
++    v2_fns: [3]Function = undefined, // softcap_v2, softcap_half_v2, down_f32_v2
+     split: ?Split = null, // loadSplit: soft-capped gate-up and fp32 down decode units two warps each (same bits)
+ 
+     /// tf_nvfp4_softcap_half and tf_nvfp4_down_half: 16 columns a warp, so a decode row's few units fill the GPU.
+@@ -371,6 +374,29 @@ pub const Nvfp4Experts = struct {
+         return v[0] == '1';
+     }
+ 
++    /// TF_INKLING2_MOE_V2: SM120 zero-SMEM register-ring non-persistent decode experts (auto-ON on sms >= 96).
++    /// 0: off (baseline); 1: auto (paired half up when items*nb <= 16*sms, else full up); 2: force paired half up; 3: force full up.
++    pub fn moeV2ModeFor(value: ?[]const u8, sms: usize) u8 {
++        if (value) |v| {
++            if (v.len == 0 or v[0] == '0') return 0;
++            if (v[0] == '2') return 2;
++            if (v[0] == '3') return 3;
++            return 1;
++        }
++        return if (sms >= 96) 1 else 0;
++    }
++
++    pub fn moeV2Mode(sms: usize) u8 {
++        return moeV2ModeFor(if (std.c.getenv("TF_INKLING2_MOE_V2")) |v| std.mem.span(v) else null, sms);
++    }
++
++    /// Whether v2 paired half-tile gate-up is chosen over full 32-col v2 gate-up.
++    pub fn v2UseHalf(mode: u8, items: usize, nb: usize, sms: usize) bool {
++        if (mode == 2) return true;
++        if (mode == 3) return false;
++        return items * nb <= 16 * @max(sms, 1);
++    }
++
+     pub fn loadSplit(e: *Nvfp4Experts, sms: usize) !void {
+         var sp: Split = undefined;
+         const names: [2][:0]const u8 = if (mx.expertNativeUnpack())
+@@ -495,6 +521,13 @@ pub const Nvfp4Experts = struct {
+             try f.allowDynamicShared(promptSmem(parts, wn));
+         }
+         e.softcap = try mx.Softcap.resolve(mod, sms);
++        e.sms = sms;
++        e.v2_mode = moeV2Mode(sms);
++        const v2_names: [3][:0]const u8 = if (mx.expertNativeUnpack())
++            .{ "tf_nvfp4_softcap_v2_nat", "tf_nvfp4_softcap_half_v2_nat", "tf_nvfp4_down_f32_v2_nat" }
++        else
++            .{ "tf_nvfp4_softcap_v2", "tf_nvfp4_softcap_half_v2", "tf_nvfp4_down_f32_v2" };
++        for (v2_names, &e.v2_fns) |name, *f| f.* = try mod.function(name);
+         return e;
+     }
+ 
+@@ -502,8 +535,66 @@ pub const Nvfp4Experts = struct {
+         e.mod.unload();
+     }
+ 
++    /// SM120 zero-SMEM register-ring non-persistent decode launch (soft-capped gate-up and fp32 down), else null.
++    fn runV2(e: *const Nvfp4Experts, s: Stream, epi: Epi, in: Rows, l: Layer, p: Plan, out: u64, items: usize, skip: i32) !?void {
++        if (e.v2_mode == 0 or e.warps != 4) return null;
++        const gate = epi == .up;
++        if (!(gate and l.caps[0] != 0) and epi != .down_f32) return null;
++        const nb = (if (gate) l.width else l.dims) / cols;
++        const units = items * nb;
++        if (units < 1) return;
++        if (gate) {
++            var a = mx.argsOf(in, true, l.up, l.up_scale, l.dims / 32, nb, p, out, l.width, mx.kernelCaps(l), skip);
++            const use_half = v2UseHalf(e.v2_mode, items, nb, e.sms);
++            const grid = if (use_half) units else (units + 1) / 2;
++            const fn_v2 = if (use_half) e.v2_fns[1] else e.v2_fns[0];
++            try launch_.launch(fn_v2, .{ .grid = .{ .x = @intCast(grid), .y = 1, .z = 1 }, .block = .{ .x = 64, .y = 1, .z = 1 } }, s, &a);
++            return;
++        }
++        var a: launch_.Args = .{};
++        a.add(in.x);
++        a.add(@as(i32, @intCast(in.stride)));
++        a.add(@as(i32, 0));
++        a.add(l.down);
++        a.add(l.down_scale);
++        a.add(@as(i32, @intCast(l.width / 32)));
++        a.add(@as(i32, @intCast(nb)));
++        for ([_]u64{ p.items, p.counts, p.members, out }) |v| a.add(v);
++        a.add(@as(i32, @intCast(l.dims)));
++        a.add(@as(f32, 0.0));
++        a.add(skip);
++        const grid = (units + 1) / 2;
++        try launch_.launch(e.v2_fns[2], .{ .grid = .{ .x = @intCast(grid), .y = 1, .z = 1 }, .block = .{ .x = 64, .y = 1, .z = 1 } }, s, &a);
++    }
++
++    /// Baseline decode launch (bypassing v2), used by TF_INKLING2_MOE_V2_CHECK=1.
++    pub fn runBaseline(e: *const Nvfp4Experts, s: Stream, epi: Epi, in: Rows, l: Layer, p: Plan, out: u64, items: usize, skip: i32) !void {
++        if (try e.runSplit(s, epi, in, l, p, out, items, skip)) |_| return;
++        if (epi == .up and l.caps[0] != 0) return e.softcap.run(s, false, in, l, p, out, items, skip);
++        const gate = epi == .up;
++        const kg = (if (gate) l.dims else l.width) / 32;
++        const nb = (if (gate) l.width else l.dims) / cols;
++        const ei: usize = if (gate and l.relu2) 3 else @backingInt(epi);
++        const grid = @min((items * nb + e.warps - 1) / e.warps, e.resident[ei]);
++        if (grid < 1) return;
++        var a: launch_.Args = .{};
++        a.add(in.x);
++        a.add(@as(i32, @intCast(in.stride)));
++        a.add(@as(i32, @intCast(if (gate) in.slots else 0)));
++        a.add(if (gate) l.up else l.down);
++        a.add(if (gate) l.up_scale else l.down_scale);
++        a.add(@as(i32, @intCast(kg)));
++        a.add(@as(i32, @intCast(nb)));
++        for ([_]u64{ p.items, p.counts, p.members, out }) |v| a.add(v);
++        a.add(@as(i32, @intCast(if (gate) l.width else l.dims)));
++        a.add(if (gate) l.limit else @as(f32, 0.0));
++        a.add(skip);
++        try launch_.launch(e.fns[ei], .{ .grid = .{ .x = @intCast(grid), .y = 1, .z = 1 }, .block = .{ .x = @intCast(e.warps * 32), .y = 1, .z = 1 } }, s, &a);
++    }
++
+     /// One call of nvfp4/experts.py's _run on a plan of at most `items` items.
+     pub fn run(e: *const Nvfp4Experts, s: Stream, epi: Epi, in: Rows, l: Layer, p: Plan, out: u64, items: usize, skip: i32) !void {
++        if (try e.runV2(s, epi, in, l, p, out, items, skip)) |_| return;
+         if (try e.runSplit(s, epi, in, l, p, out, items, skip)) |_| return;
+         if (epi == .up and l.caps[0] != 0) return e.softcap.run(s, false, in, l, p, out, items, skip);
+         const gate = epi == .up;
+@@ -733,3 +824,17 @@ pub const Nvfp4Experts = struct {
+ test {
+     _ = @import("experts_host_test.zig"); // Grouped's refusals before any launch
+ }
++
++test "nvfp4 experts: SM120 moe v2 mode auto-enables on sms >= 96 and honors TF_INKLING2_MOE_V2" {
++    try std.testing.expectEqual(@as(u8, 0), Nvfp4Experts.moeV2ModeFor(null, 48));
++    try std.testing.expectEqual(@as(u8, 1), Nvfp4Experts.moeV2ModeFor(null, 96));
++    try std.testing.expectEqual(@as(u8, 1), Nvfp4Experts.moeV2ModeFor(null, 188));
++    try std.testing.expectEqual(@as(u8, 0), Nvfp4Experts.moeV2ModeFor("0", 188));
++    try std.testing.expectEqual(@as(u8, 1), Nvfp4Experts.moeV2ModeFor("1", 48));
++    try std.testing.expectEqual(@as(u8, 2), Nvfp4Experts.moeV2ModeFor("2", 188));
++    try std.testing.expectEqual(@as(u8, 3), Nvfp4Experts.moeV2ModeFor("3", 188));
++    try std.testing.expect(Nvfp4Experts.v2UseHalf(1, 59, 36, 188)); // B=7: 2124 <= 3008
++    try std.testing.expect(!Nvfp4Experts.v2UseHalf(1, 119, 36, 188)); // B=14: 4284 > 3008
++    try std.testing.expect(Nvfp4Experts.v2UseHalf(2, 119, 36, 188));
++    try std.testing.expect(!Nvfp4Experts.v2UseHalf(3, 8, 36, 188));
++}
+diff --git a/zig/src/cuda/moe_glue.zig b/zig/src/cuda/moe_glue.zig
+index 8920f4b..d5adbf2 100644
+--- a/zig/src/cuda/moe_glue.zig
++++ b/zig/src/cuda/moe_glue.zig
+@@ -5,6 +5,7 @@ const module = @import("module.zig");
+ const launch_ = @import("launch.zig");
+ const stream_ = @import("stream.zig");
+ const norms = @import("norms.zig");
++const abi = @import("abi.zig");
+ 
+ const Driver = @import("driver.zig").Driver;
+ const Module = module.Module;
+@@ -35,12 +36,37 @@ pub const MoeGlue = struct {
+     topk_score128_fn: Function, // the score form up to 128 experts
+     topk_groups_fn: Function, // the score form, group-limited
+     combine_fn: Function,
++    combine_v2_fn: Function,
++    moe_v2: bool,
++
++    fn deviceSms(d: *const Driver) usize {
++        var dev: abi.Device = 0;
++        var sms: c_int = 0;
++        if (d.api.cuCtxGetDevice(&dev) != abi.success) return 0;
++        if (d.api.cuDeviceGetAttribute(&sms, .multiprocessor_count, dev) != abi.success or sms <= 0) return 0;
++        return @intCast(sms);
++    }
++
++    fn moeV2On(sms: usize) bool {
++        if (std.c.getenv("TF_INKLING2_MOE_V2")) |v| return v[0] != 0 and v[0] != '0';
++        return sms >= 96;
++    }
+ 
+     pub fn load(d: *const Driver) !MoeGlue {
+         if (!kernels.available) return error.BuiltWithoutKernels;
+         var mod = try Module.load(d, kernels.moe_glue);
+         errdefer mod.unload();
+-        return .{ .mod = mod, .topk_fn = try mod.function("tf_moe_topk_sigmoid"), .topk_warp_fn = try mod.function("tf_moe_topk_sigmoid_warp"), .topk_score_fn = try mod.function("tf_moe_topk_sigmoid_score_warp"), .topk_score128_fn = try mod.function("tf_moe_topk_sigmoid_score_warp_128"), .topk_groups_fn = try mod.function("tf_moe_topk_sigmoid_score_groups"), .combine_fn = try mod.function("tf_moe_combine") };
++        return .{
++            .mod = mod,
++            .topk_fn = try mod.function("tf_moe_topk_sigmoid"),
++            .topk_warp_fn = try mod.function("tf_moe_topk_sigmoid_warp"),
++            .topk_score_fn = try mod.function("tf_moe_topk_sigmoid_score_warp"),
++            .topk_score128_fn = try mod.function("tf_moe_topk_sigmoid_score_warp_128"),
++            .topk_groups_fn = try mod.function("tf_moe_topk_sigmoid_score_groups"),
++            .combine_fn = try mod.function("tf_moe_combine"),
++            .combine_v2_fn = try mod.function("tf_moe_combine_f32_bf16_v2"),
++            .moe_v2 = moeV2On(deviceSms(d)),
++        };
+     }
+ 
+     pub fn unload(g: *MoeGlue) void {
+@@ -78,9 +104,34 @@ pub const MoeGlue = struct {
+         try launch_.launch(g.topk_fn, .{ .grid = .{ .x = @intCast(rows), .y = 1, .z = 1 }, .block = .{ .x = threads } }, s, &a);
+     }
+ 
++    /// Baseline combine (bypassing v2), used by TF_INKLING2_MOE_V2_CHECK=1.
++    pub fn combineBaseline(g: *const MoeGlue, s: Stream, y: u64, y_kind: Kind, w: u64, out: u64, out_kind: Kind, rows: usize, slots: usize, dims: usize) !void {
++        if (rows == 0) return;
++        var a: launch_.Args = .{};
++        a.add(y);
++        a.add(@as(i32, @backingInt(y_kind)));
++        a.add(w);
++        a.add(out);
++        a.add(@as(i32, @backingInt(out_kind)));
++        a.add(@as(i32, @intCast(slots)));
++        a.add(@as(i32, @intCast(dims)));
++        const cols: u32 = @intCast((dims + threads - 1) / threads);
++        try launch_.launch(g.combine_fn, .{ .grid = .{ .x = @intCast(rows), .y = cols, .z = 1 }, .block = .{ .x = threads } }, s, &a);
++    }
++
+     /// out [rows, dims] = the sum, in slot order, of w [rows, slots] (fp32) times y [rows, slots, dims].
+     pub fn combine(g: *const MoeGlue, s: Stream, y: u64, y_kind: Kind, w: u64, out: u64, out_kind: Kind, rows: usize, slots: usize, dims: usize) !void {
+         if (rows == 0) return;
++        if (g.moe_v2 and y_kind == .f32 and out_kind == .bf16 and dims % 2 == 0 and rows <= 32) {
++            var a: launch_.Args = .{};
++            a.add(y);
++            a.add(w);
++            a.add(out);
++            a.add(@as(i32, @intCast(slots)));
++            a.add(@as(i32, @intCast(dims)));
++            const cols: u32 = @intCast((dims / 2 + 31) / 32);
++            return launch_.launch(g.combine_v2_fn, .{ .grid = .{ .x = @intCast(rows), .y = cols, .z = 1 }, .block = .{ .x = 32 } }, s, &a);
++        }
+         var a: launch_.Args = .{};
+         a.add(y);
+         a.add(@as(i32, @backingInt(y_kind)));
+diff --git a/zig/src/families/inkling2/mini_visit.zig b/zig/src/families/inkling2/mini_visit.zig
+index e79b2b4..3fc981e 100644
+--- a/zig/src/families/inkling2/mini_visit.zig
++++ b/zig/src/families/inkling2/mini_visit.zig
+@@ -738,7 +738,63 @@ fn visitOne(m: *Model, k: *const Kernels, s: cuda.Stream, r: *const Rows, v: u32
+ }
+ 
+ /// The router's picks over sigmoid scores, the routed experts as stored (core experts), their weighted sum in bf16.
++/// TF_INKLING2_MOE_V2_CHECK=1 (ungraphed decode only): compares full MoE output bytewise between baseline and v2.
++const moe_check = struct {
++    var state: enum(u8) { unknown, off, enabled } = .unknown;
++    var calls: u64 = 0;
++    var bad: u64 = 0;
++    fn on() bool {
++        if (state == .unknown) {
++            state = .off;
++            if (std.c.getenv("TF_INKLING2_MOE_V2_CHECK")) |v| if (v[0] == '1') {
++                state = .enabled;
++            };
++        }
++        return state == .enabled;
++    }
++    fn grab(s: cuda.Stream, gpa: std.mem.Allocator, ptr: u64, bytes: usize) ![]u8 {
++        const buf = try gpa.alloc(u8, bytes);
++        try s.synchronize();
++        try s.d.check(s.d.api.cuMemcpyDtoH_v2(buf.ptr, ptr, bytes), "dtoh");
++        return buf;
++    }
++    fn run(m: *Model, k: *const Kernels, s: cuda.Stream, r: *const Rows, L: *const wts.Layer) !void {
++        const gpa = std.heap.page_allocator;
++        const t = m.c;
++        const h: usize = t.hidden;
++        const n = r.n;
++        const pairs = n * t.topk;
++        const tile: usize = 16;
++        const items = cuda.grouped.maxItems(pairs, t.experts, tile);
++        const up_in: cuda.experts.Rows = .{ .x = m.s.xm, .stride = h, .slots = t.topk };
++        const down_in: cuda.experts.Rows = .{ .x = m.s.act, .stride = t.expert_inter };
++        try ops.rowdotBaseline(&k.ops, s, m.s.xm, L.router, m.s.scores, n, t.experts, h, false, true);
++        try ops.topk(&k.ops, s, m.s.scores, L.router_bias, m.s.pick, m.s.rw, n, t.experts, t.topk, t.route_scale);
++        try k.router.route(s, m.s.pick, pairs, t.experts, tile, m.s.plan);
++        try k.nv.runBaseline(s, .up, up_in, L.experts, m.s.plan, m.s.act, items, -1);
++        try k.nv.runBaseline(s, .down_f32, down_in, L.experts, m.s.plan, m.s.y, items, -1);
++        try k.glue.combineBaseline(s, m.s.y, .f32, m.s.rw, m.s.moe, .bf16, n, t.topk, h);
++        const want = try grab(s, gpa, m.s.moe, n * h * 2);
++        defer gpa.free(want);
++        try moeRun(m, k, s, r, L);
++        const got = try grab(s, gpa, m.s.moe, n * h * 2);
++        defer gpa.free(got);
++        calls += 1;
++        if (!std.mem.eql(u8, want, got)) {
++            bad += 1;
++            std.debug.print("[moecheck] MISMATCH call={d} rows={d} bad={d}\n", .{ calls, n, bad });
++        } else if (calls % 500 == 0) {
++            std.debug.print("[moecheck] {d} calls (rows={d}): 0 mismatches\n", .{ calls, n });
++        }
++    }
++};
++
+ fn moe(m: *Model, k: *const Kernels, s: cuda.Stream, r: *const Rows, L: *const wts.Layer) !void {
++    if (!r.prompt and !m.graphed and L.experts.format == .nvfp4 and moe_check.on()) return moe_check.run(m, k, s, r, L);
++    return moeRun(m, k, s, r, L);
++}
++
++fn moeRun(m: *Model, k: *const Kernels, s: cuda.Stream, r: *const Rows, L: *const wts.Layer) !void {
+     const t = m.c;
+     const h: usize = t.hidden;
+     const n = r.n;
+@@ -746,12 +802,17 @@ fn moe(m: *Model, k: *const Kernels, s: cuda.Stream, r: *const Rows, L: *const w
+     if (r.prompt and ops.rowdotTcFits(n, h)) {
+         try ops.rowdotTc(&k.ops, s, m.s.xm, L.router, m.s.scores, 0, n, t.experts, h, t.experts, .sigmoid);
+     } else try ops.rowdot(&k.ops, s, m.s.xm, L.router, m.s.scores, n, t.experts, h, false, true);
+-    try ops.topk(&k.ops, s, m.s.scores, L.router_bias, m.s.pick, m.s.rw, n, t.experts, t.topk, t.route_scale);
+     const tc_nv = r.prompt and cuda.experts_mx.prefillTcMode() != 0 and L.experts.format == .nvfp4 and h % 64 == 0 and t.expert_inter % 64 == 0;
+     const v2 = if (tc_nv and cuda.experts_mx.prefillTcFusedQ() and L.experts.caps[0] != 0) cuda.experts.Nvfp4Experts.promptMoeV2() else null;
+     const tile: usize = if (v2) |md| md.tile else if (r.prompt) cuda.experts.promptTile(L.experts.format) else 16;
+     const items = cuda.grouped.maxItems(pairs, t.experts, tile);
+-    try k.router.route(s, m.s.pick, pairs, t.experts, tile, m.s.plan);
++    const fused_plan = !r.prompt and ops.moeV2On(k.ops.sms) and n <= 16 and t.experts <= 256 and t.topk <= 32 and pairs <= 256 and tile == 16;
++    if (fused_plan) {
++        try ops.topkPlan(&k.ops, s, m.s.scores, L.router_bias, m.s.pick, m.s.rw, n, t.experts, t.topk, t.route_scale, tile, m.s.plan);
++    } else {
++        try ops.topk(&k.ops, s, m.s.scores, L.router_bias, m.s.pick, m.s.rw, n, t.experts, t.topk, t.route_scale);
++        try k.router.route(s, m.s.pick, pairs, t.experts, tile, m.s.plan);
++    }
+     const gx = k.experts();
+     const up_in: cuda.experts.Rows = .{ .x = m.s.xm, .stride = h, .slots = t.topk };
+     const down_in: cuda.experts.Rows = .{ .x = m.s.act, .stride = t.expert_inter };
+diff --git a/zig/src/families/inkling2/ops.zig b/zig/src/families/inkling2/ops.zig
+index 1dbd887..d363299 100644
+--- a/zig/src/families/inkling2/ops.zig
++++ b/zig/src/families/inkling2/ops.zig
+@@ -70,8 +70,10 @@ pub const Kernels = struct {
+     mix: cuda.Function,
+     mix_rows: cuda.Function,
+     rowdot: cuda.Function,
++    rowdot_rows: cuda.Function,
+     topk: cuda.Function,
+     topk_warp: cuda.Function,
++    topk_plan: cuda.Function,
+     gateup: cuda.Function,
+     conv: cuda.Function,
+     softcap: cuda.Function,
+@@ -114,8 +116,10 @@ pub const Kernels = struct {
+             .mix = try mod.function("tf_ink2_mix"),
+             .mix_rows = try mod.function("tf_ink2_mix_rows"),
+             .rowdot = try mod.function("tf_ink2_rowdot"),
++            .rowdot_rows = try mod.function("tf_ink2_rowdot_rows"),
+             .topk = try mod.function("tf_ink2_topk"),
+             .topk_warp = try mod.function("tf_ink2_topk_warp"),
++            .topk_plan = try mod.function("tf_ink2_topk_plan"),
+             .gateup = try mod.function("tf_ink2_gateup"),
+             .conv = try mod.function("tf_ink2_conv"),
+             .softcap = try mod.function("tf_ink2_softcap"),
+@@ -219,6 +223,20 @@ pub fn mix(k: *const Kernels, s: cuda.Stream, m: MixArgs) !void {
+     try go(if (narrow) k.mix else k.mix_rows, s, .{ .x = @intCast(m.rows) }, 512, &a); // equal bits either way
+ }
+ 
++/// TF_INKLING2_MOE_V2=0 disables SM120 MoE decode auxiliary fusions (multi-row router dot, fused topk+plan).
++pub fn moeV2On(sms: u32) bool {
++    if (std.c.getenv("TF_INKLING2_MOE_V2")) |v| return v[0] != 0 and v[0] != '0';
++    return sms >= 96;
++}
++
++/// Baseline rowdot (bypassing multi-row v2), used by TF_INKLING2_MOE_V2_CHECK=1.
++pub fn rowdotBaseline(k: *const Kernels, s: cuda.Stream, x: u64, w: u64, out: u64, rows: usize, j: usize, c: usize, out_bf16: bool, sigmoid: bool) !void {
++    var a: cuda.Args = .{};
++    for ([_]u64{ x, w, out }) |v| a.add(v);
++    for ([_]i32{ int(j), int(c), @intFromBool(out_bf16), @intFromBool(sigmoid) }) |v| a.add(v);
++    try go(k.rowdot, s, .{ .x = @intCast(rows), .y = @intCast((j + 7) / 8) }, 256, &a);
++}
++
+ /// out[row, j] = x[row] . w[j] over `c` (bf16 in), `j` outputs a row, bf16 or fp32 out, sigmoid when `sigmoid`.
+ pub fn rowdot(k: *const Kernels, s: cuda.Stream, x: u64, w: u64, out: u64, rows: usize, j: usize, c: usize, out_bf16: bool, sigmoid: bool) !void {
+     var a: cuda.Args = .{};
+@@ -227,6 +245,10 @@ pub fn rowdot(k: *const Kernels, s: cuda.Stream, x: u64, w: u64, out: u64, rows:
+         for ([_]i32{ int(rows), int(j), int(c), @intFromBool(sigmoid) }) |v| a.add(v);
+         return go(k.rowdot_tiles, s, .{ .x = @intCast((rows + 31) / 32), .y = @intCast((j + 15) / 16) }, 256, &a);
+     }
++    if (moeV2On(k.sms) and !out_bf16 and rows >= 2 and rows <= 16) {
++        for ([_]i32{ int(rows), int(j), int(c), @intFromBool(sigmoid) }) |v| a.add(v);
++        return go(k.rowdot_rows, s, .{ .x = @intCast(j) }, 32, &a);
++    }
+     for ([_]i32{ int(j), int(c), @intFromBool(out_bf16), @intFromBool(sigmoid) }) |v| a.add(v);
+     try go(k.rowdot, s, .{ .x = @intCast(rows), .y = @intCast((j + 7) / 8) }, 256, &a);
+ }
+@@ -279,6 +301,19 @@ pub fn topk(k: *const Kernels, s: cuda.Stream, scores: u64, bias: u64, pick: u64
+     try go(k.topk, s, .{ .x = @intCast(rows) }, 512, &a);
+ }
+ 
++/// Fused decode top-k + grouped plan in one 256-thread CTA (rows <= 16, experts <= 256, top <= 32, rows * top <= 256).
++pub fn topkPlan(k: *const Kernels, s: cuda.Stream, scores: u64, bias: u64, pick: u64, wts: u64, rows: usize, experts: usize, top: usize, scale: f32, tile: usize, plan: cuda.grouped.Plan) !void {
++    try routerFits(experts, top);
++    var a: cuda.Args = .{};
++    for ([_]u64{ scores, bias, pick, wts, plan.members, plan.items, plan.counts }) |v| a.add(v);
++    a.add(int(rows));
++    a.add(int(experts));
++    a.add(int(top));
++    a.add(scale);
++    a.add(int(tile));
++    try go(k.topk_plan, s, .{ .x = 1 }, 256, &a);
++}
++
+ /// TF_INKLING2_TOPK_WARP=0: the router's picks a 512-thread block a row, as before (the warp form has the same bits).
+ fn topkWarp() bool {
+     const S = struct {

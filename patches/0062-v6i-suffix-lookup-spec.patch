@@ -1,0 +1,410 @@
+diff --git a/zig/src/families/inkling2/mini_dflash.zig b/zig/src/families/inkling2/mini_dflash.zig
+index e4148c5..cd7c496 100644
+--- a/zig/src/families/inkling2/mini_dflash.zig
++++ b/zig/src/families/inkling2/mini_dflash.zig
+@@ -129,6 +129,87 @@ fn sharedAttnOn() bool {
+     return envOn("TF_INKLING2_DRAFT_SHARED_ATTN");
+ }
+ 
++/// TF_INKLING2_SUFFIX_SPEC=1: opt-in Prompt Suffix-Lookup + DFlash2 hybrid speculation.
++/// When the stream's tail n-gram (k = min_k..8) matches an earlier position in history (prompt + generated tokens)
++/// with at least 2 real continuation tokens, propose the next `depth` tokens directly on CPU (<0.05 ms) and skip
++/// the DFlash2 GPU pass for that stream; otherwise fall back transparently to DFlash2. Unset/0 = identical to v6h.
++pub fn suffixSpecOn() bool {
++    const S = struct {
++        var v: ?bool = null;
++    };
++    if (S.v == null) S.v = if (std.c.getenv("TF_INKLING2_SUFFIX_SPEC")) |e| e[0] == '1' else false;
++    return S.v.?;
++}
++
++/// TF_INKLING2_SUFFIX_TRACE=1: log suffix_hits, suffix_accepted, dflash_hits, dflash_accepted telemetry.
++fn suffixTraceOn() bool {
++    const S = struct {
++        var v: ?bool = null;
++    };
++    if (S.v == null) S.v = if (std.c.getenv("TF_INKLING2_SUFFIX_TRACE")) |e| e[0] == '1' else false;
++    return S.v.?;
++}
++
++/// TF_INKLING2_SUFFIX_MIN_K (default 4, clamped 2..8): minimum n-gram tail length for suffix-lookup hits.
++fn suffixMinK() usize {
++    const S = struct {
++        var v: ?usize = null;
++    };
++    if (S.v == null) {
++        var k: usize = 4;
++        if (std.c.getenv("TF_INKLING2_SUFFIX_MIN_K")) |raw| {
++            if (std.fmt.parseInt(usize, std.mem.span(raw), 10)) |parsed| {
++                k = std.math.clamp(parsed, 2, suffix_max_k);
++            } else |_| {}
++        }
++        S.v = k;
++    }
++    return S.v.?;
++}
++
++const suffix_max_k: usize = 8;
++const suffix_max_scan: usize = 262_144;
++
++/// Backwards n-gram suffix lookup over `tokens` (ending with `pending`): finds the longest match of length `k` in
++/// `[min_k_in, suffix_max_k]` ending at an earlier position with at least 2 real continuation tokens, preferring
++/// longer `k` and breaking ties by most recent occurrence. Fills `out` with the continuation (wrapping periodically
++/// when a short repeating match sits within `out.len` of the tail) and returns `k`, or null to fall back to DFlash2.
++fn suffixLookup(tokens: []const u32, pending: u32, min_k_in: usize, vocab: usize, out: []u32) ?usize {
++    if (out.len == 0) return null;
++    const min_k = std.math.clamp(min_k_in, 2, suffix_max_k);
++    const n = tokens.len;
++    if (n < min_k + 2 or tokens[n - 1] != pending) return null;
++    const t0 = tokens[n - 1];
++    const t1 = tokens[n - 2];
++    const lo: usize = @max(min_k - 1, n -| suffix_max_scan);
++    var best_e: ?usize = null;
++    var best_k: usize = 0;
++    var e: usize = n - 3;
++    while (true) {
++        if (tokens[e] == t0 and tokens[e - 1] == t1) {
++            const k_lim = @min(suffix_max_k, e + 1);
++            var k: usize = 2;
++            while (k < k_lim and tokens[e - k] == tokens[n - 1 - k]) : (k += 1) {}
++            if (k >= min_k and k > best_k) {
++                best_k = k;
++                best_e = e;
++                if (best_k == suffix_max_k) break;
++            }
++        }
++        if (e == lo) break;
++        e -= 1;
++    }
++    const hit_e = best_e orelse return null;
++    const period = (n - 1) - hit_e;
++    for (0..out.len) |j| {
++        const idx = hit_e + 1 + j;
++        const tok = if (idx < n) tokens[idx] else out[j - period];
++        if (tok >= vocab) return null;
++        out[j] = tok;
++    }
++    return best_k;
++}
++
+ const HoldCost = lanes.hold_price.HoldCost;
+ /// A hold pass's ms on one GB10 (TF_INKLING2_DRAFT_TRACE=1): by streams held together; one block a stream at any depth.
+ /// (2026-11-26, FP8 layers and NVFP4 head.) TF_INKLING2_REPRICE=0 restores the 2026-11-24 table.
+@@ -302,6 +383,8 @@ const LaneState = struct {
+     holds: u64 = 0, // holds so far: block verification's draft nonce
+     bv: bool = false, // the last hold drew its drafts for block verification (own noise, laws in the walk)
+     bv_stats: bool = false, // with bv: the drafts are the keyed race's (laws exported for statistics only)
++    from_suffix: bool = false, // the last hold was proposed on CPU via prompt suffix lookup (skip GPU DFlash2)
++    used_for_verify: bool = false, // heldFn read these drafts into a verification window
+ 
+     fn draft(l: *const LaneState, i: usize) u32 {
+         return l.walk[1 + i];
+@@ -383,6 +466,13 @@ pub const Drafter = struct {
+     chances: bool = false,
+     chances_shared: bool = false,
+     vcap: bool = false,
++    suffix_hits: u64 = 0,
++    suffix_proposed: u64 = 0,
++    suffix_accepted: u64 = 0,
++    dflash_hits: u64 = 0,
++    dflash_proposed: u64 = 0,
++    dflash_accepted: u64 = 0,
++    suffix_rounds: u64 = 0,
+ 
+     fn alloc(x: *Drafter, bytes: usize) !u64 {
+         var b = try DeviceBuffer.alloc(x.d, @max(bytes, 256));
+@@ -477,6 +567,9 @@ pub const Drafter = struct {
+         x.chances_shared = chancesSharedOn() or x.vcap;
+         try x.scratch();
+         try x.s.synchronize();
++        if (suffixSpecOn()) {
++            std.log.info("Inkling 2 Mini DFlash2: suffix-lookup hybrid speculation enabled (min_k={d}, max_k={d}, trace={})", .{ suffixMinK(), suffix_max_k, suffixTraceOn() });
++        }
+         return x;
+     }
+ 
+@@ -858,6 +951,25 @@ pub const Drafter = struct {
+     fn releaseFn(ptr: *anyopaque, s: *Stream) void {
+         const x = self(ptr);
+         if (x.lanes.fetchRemove(s)) |e| x.slots.items[e.value.slot].used = false;
++        if (suffixSpecOn() and suffixTraceOn() and (x.suffix_hits > 0 or x.dflash_hits > 0)) {
++            x.logSuffixStats("release");
++        }
++    }
++
++    fn logSuffixStats(x: *const Drafter, tag: []const u8) void {
++        const s_avg = if (x.suffix_hits > 0) @as(f64, @floatFromInt(x.suffix_accepted)) / @as(f64, @floatFromInt(x.suffix_hits)) else 0;
++        const d_avg = if (x.dflash_hits > 0) @as(f64, @floatFromInt(x.dflash_accepted)) / @as(f64, @floatFromInt(x.dflash_hits)) else 0;
++        std.log.info("[suffix-spec {s}] suffix_hits={d} suffix_proposed={d} suffix_accepted={d} ({d:.2}/hit) dflash_hits={d} dflash_proposed={d} dflash_accepted={d} ({d:.2}/hit)", .{
++            tag,
++            x.suffix_hits,
++            x.suffix_proposed,
++            x.suffix_accepted,
++            s_avg,
++            x.dflash_hits,
++            x.dflash_proposed,
++            x.dflash_accepted,
++            d_avg,
++        });
+     }
+ 
+     /// The stream's last walk on the host (one sync per round, then a small read).
+@@ -879,6 +991,7 @@ pub const Drafter = struct {
+             const l = x.lanes.getPtr(s) orelse return error.DraftStreamUnknown;
+             if (toks.len > l.held) return error.DraftHeldFewer;
+             try x.fetch(l);
++            l.used_for_verify = true;
+             for (toks, 0..) |*t, i| t.* = l.draft(i);
+         }
+     }
+@@ -892,6 +1005,14 @@ pub const Drafter = struct {
+         if (out.len > l.held) return false;
+         if (x.lanes.count() > 1 and !x.chances_shared) return false;
+         if (out.len == 0) return true;
++        if (l.from_suffix) {
++            var run: f64 = 1;
++            for (out) |*o| {
++                run *= 0.85;
++                o.* = run;
++            }
++            return true;
++        }
+         try x.fetch(l);
+         var run: f64 = 1;
+         for (out, 0..) |*o, i| {
+@@ -914,7 +1035,7 @@ pub const Drafter = struct {
+     /// The rows a verify kept (the pending row and the drafts that landed) and the target's token after the last:
+     /// each kept draft landed, the next one landed iff the target's token is it.
+     fn observe(x: *Drafter, l: *const LaneState, item: dr.Absorb) void {
+-        if (!l.fetched or l.held == 0 or item.start != l.anchor or item.prompt) return;
++        if (l.from_suffix or !l.fetched or l.held == 0 or item.start != l.anchor or item.prompt) return;
+         const rows: usize = @intCast(item.features.rows);
+         if (rows == 0) return;
+         const kept = @min(rows - 1, l.held);
+@@ -923,6 +1044,20 @@ pub const Drafter = struct {
+         if (kept < l.held and item.follow.len > kept) x.landing.observe(sampled, l.own(kept), item.follow[kept] == l.draft(kept));
+     }
+ 
++    fn observeSuffix(x: *Drafter, l: *const LaneState, item: dr.Absorb) void {
++        if (!l.used_for_verify or l.held == 0 or item.start != l.anchor or item.prompt) return;
++        const rows: usize = @intCast(item.features.rows);
++        if (rows == 0) return;
++        const kept: u64 = @min(rows - 1, l.held);
++        if (l.from_suffix) {
++            x.suffix_accepted += kept;
++        } else {
++            x.dflash_accepted += kept;
++        }
++        x.suffix_rounds += 1;
++        if (suffixTraceOn() and x.suffix_rounds % 50 == 0) x.logSuffixStats("periodic");
++    }
++
+     fn mm_(x: *Drafter, in: u64, ld: usize, m: usize, w: Lane, out: u64) !void {
+         try x.tk.lane.matmulOut(x.s, in, ld, m, w, out, .bf16, x.part);
+     }
+@@ -1002,6 +1137,7 @@ pub const Drafter = struct {
+                 const f = item.features;
+                 if (f.rows == 0) continue;
+                 if (x.chances) x.observe(l, item);
++                if (suffixSpecOn()) x.observeSuffix(l, item);
+                 if (item.start > l.end or l.end == 0) l.from = item.start;
+                 const sl = &x.slots.items[l.slot];
+                 const n: usize = f.rows;
+@@ -1014,6 +1150,8 @@ pub const Drafter = struct {
+                 l.end = item.start + f.rows;
+                 l.held = 0;
+                 l.fetched = false;
++                l.from_suffix = false;
++                l.used_for_verify = false;
+             }
+             if (off > 0) {
+                 try cuda.copy_source.enqueue(x.d, x.cat_pos, std.mem.sliceAsBytes(pos_h[0..off]), x.s);
+@@ -1031,6 +1169,7 @@ pub const Drafter = struct {
+             if (item.rows != null) return error.TreesNotBuilt;
+             if (f.rows == 0) continue;
+             if (x.chances) x.observe(l, item);
++            if (suffixSpecOn()) x.observeSuffix(l, item);
+             if (item.prompt and promptTrimOn()) {
+                 any_prompt = true;
+                 const plen = item.stream.prompt().len;
+@@ -1041,6 +1180,8 @@ pub const Drafter = struct {
+                     l.end = item_end;
+                     l.held = 0;
+                     l.fetched = false;
++                    l.from_suffix = false;
++                    l.used_for_verify = false;
+                     continue;
+                 }
+                 const want_start = @max(item.start, live_from);
+@@ -1053,6 +1194,8 @@ pub const Drafter = struct {
+                 l.end = item_end;
+                 l.held = 0;
+                 l.fetched = false;
++                l.from_suffix = false;
++                l.used_for_verify = false;
+                 continue;
+             }
+             if (item.start > l.end or l.end == 0) l.from = item.start; // a gap (a resumed prompt): attend from here
+@@ -1066,6 +1209,8 @@ pub const Drafter = struct {
+             l.end = item.start + f.rows; // rows past a rewound end are rewritten in place
+             l.held = 0;
+             l.fetched = false;
++            l.from_suffix = false;
++            l.used_for_verify = false;
+         }
+         if (trace and traced_rows > 0) try traceAbsorb(x, items.len, traced_rows, any_prompt, t0);
+     }
+@@ -1212,7 +1357,8 @@ pub const Drafter = struct {
+     }
+ 
+     fn holdBatch(x: *Drafter, items: []const dr.Hold) !void {
+-        const S = items.len;
++        const use_suffix = suffixSpecOn();
++        const min_k = if (use_suffix) suffixMinK() else 4;
+         var ids: [max_rows]i32 = undefined;
+         var bpos: [max_rows]i32 = undefined;
+         var rings: [max_batch]u64 = undefined;
+@@ -1223,13 +1369,40 @@ pub const Drafter = struct {
+         var depths: [max_batch]u32 = undefined;
+         var keys: [max_batch]DraftKey = @splat(.{ .seed = 0, .inv_t = 0, .pos = 0 });
+         var keyed = false;
+-        for (items, 0..) |item, s| {
++        var gpu_s: usize = 0;
++        for (items) |item| {
+             const l = x.lanes.getPtr(item.stream) orelse return error.DraftStreamUnknown;
+             if (item.lanes != null) return error.TreesNotBuilt;
+             if (item.depth == 0 or item.position == 0) return error.DraftDepth;
+             const anchor = item.position - 1;
+             if (l.end != anchor) return error.DraftContextGap;
+             if (anchor + block > std.math.maxInt(i32)) return error.DraftContextGap;
++            const want = @min(item.depth, depth);
++            if (use_suffix) {
++                var proposed: [depth]u32 = undefined;
++                if (suffixLookup(item.tokens, item.pending, min_k, x.vocab, proposed[0..want])) |_| {
++                    l.walk[0] = item.pending;
++                    for (0..want) |j| {
++                        l.walk[1 + j] = proposed[j];
++                        l.walk[block + 1 + j] = @bitCast(@as(f32, 0.85));
++                    }
++                    l.anchor = anchor;
++                    l.held = want;
++                    l.fetched = true;
++                    l.bv = false;
++                    l.bv_stats = false;
++                    l.from_suffix = true;
++                    l.used_for_verify = false;
++                    l.holds += 1;
++                    x.suffix_hits += 1;
++                    x.suffix_proposed += want;
++                    continue;
++                }
++                x.dflash_hits += 1;
++                x.dflash_proposed += want;
++            }
++            const s = gpu_s;
++            gpu_s += 1;
+             const sl = &x.slots.items[l.slot];
+             for (0..block) |t| {
+                 ids[s * block + t] = @intCast(if (t == 0) item.pending else mask_token);
+@@ -1240,10 +1413,12 @@ pub const Drafter = struct {
+             froms[s] = @intCast(l.from);
+             walks[s] = sl.walk;
+             states[s] = l;
+-            depths[s] = @min(item.depth, depth);
++            depths[s] = want;
+             l.anchor = anchor;
+             l.fetched = false;
+             l.bv = false;
++            l.from_suffix = false;
++            l.used_for_verify = false;
+             if (keyedOn()) if (cuda.sample.ruleFor(item.sampling)) |r| {
+                 keys[s] = .{ .seed = r.seed, .inv_t = r.inv_t, .pos = @intCast(item.position) };
+                 if (bv.holds(r)) {
+@@ -1262,21 +1437,22 @@ pub const Drafter = struct {
+             };
+             l.holds += 1;
+         }
+-        const M = S * block;
++        if (gpu_s == 0) return;
++        const M = gpu_s * block;
+         try cuda.copy_source.enqueue(x.d, x.ids, std.mem.sliceAsBytes(ids[0..M]), x.s);
+         try cuda.copy_source.enqueue(x.d, x.bpos, std.mem.sliceAsBytes(bpos[0..M]), x.s);
+-        try cuda.copy_source.enqueue(x.d, x.rings, std.mem.sliceAsBytes(rings[0..S]), x.s);
+-        try cuda.copy_source.enqueue(x.d, x.starts, std.mem.sliceAsBytes(starts[0..S]), x.s);
+-        try cuda.copy_source.enqueue(x.d, x.froms, std.mem.sliceAsBytes(froms[0..S]), x.s);
+-        try cuda.copy_source.enqueue(x.d, x.walks, std.mem.sliceAsBytes(walks[0..S]), x.s);
+-        if (keyed) try cuda.copy_source.enqueue(x.d, x.keys, std.mem.sliceAsBytes(keys[0..S]), x.s);
++        try cuda.copy_source.enqueue(x.d, x.rings, std.mem.sliceAsBytes(rings[0..gpu_s]), x.s);
++        try cuda.copy_source.enqueue(x.d, x.starts, std.mem.sliceAsBytes(starts[0..gpu_s]), x.s);
++        try cuda.copy_source.enqueue(x.d, x.froms, std.mem.sliceAsBytes(froms[0..gpu_s]), x.s);
++        try cuda.copy_source.enqueue(x.d, x.walks, std.mem.sliceAsBytes(walks[0..gpu_s]), x.s);
++        if (keyed) try cuda.copy_source.enqueue(x.d, x.keys, std.mem.sliceAsBytes(keys[0..gpu_s]), x.s);
+         x.synced = false;
+-        if (draftGraphsOn() and S <= max_batch) {
+-            const g = &x.hold_graphs[S][@intFromBool(keyed)];
++        if (draftGraphsOn() and gpu_s <= max_batch) {
++            const g = &x.hold_graphs[gpu_s][@intFromBool(keyed)];
+             if (g.* == null) {
+                 try x.s.synchronize();
+                 try cuda.graph.beginCapture(x.s, .thread_local);
+-                x.pass(S, keyed) catch |e| {
++                x.pass(gpu_s, keyed) catch |e| {
+                     if (cuda.graph.endCapture(x.s)) |cg| {
+                         var gg = cg;
+                         gg.deinit();
+@@ -1289,13 +1465,13 @@ pub const Drafter = struct {
+             }
+             try g.*.?.launchOn(x.s);
+         } else {
+-            try x.pass(S, keyed);
++            try x.pass(gpu_s, keyed);
+         }
+-        for (states[0..S], depths[0..S]) |l, n| l.held = n;
++        for (states[0..gpu_s], depths[0..gpu_s]) |l, n| l.held = n;
+         x.passes += 1;
+         if (std.c.getenv("TF_INKLING2_DFLASH2_LOG") != null) {
+             try x.s.synchronize();
+-            for (0..S) |s| {
++            for (0..gpu_s) |s| {
+                 var w: [block]i32 = undefined;
+                 try cuda.memory.download(x.d, walks[s], std.mem.sliceAsBytes(&w));
+                 std.log.info("dflash2 pass {d}: stream {d} anchor {d} at {d} drafts {any}", .{ x.passes, s, w[0], starts[s], w[1..] });
+@@ -1401,3 +1577,38 @@ test "a ring holds a window of every layer's K and V" {
+     try std.testing.expectEqual(@as(usize, 576), dyn_width);
+     try std.testing.expectEqual(@as(usize, 4 * 2304 * 2), row_bytes);
+ }
++
++test "suffixLookup matches longest n-gram (4..8), breaks ties by recency, and skips period-1 loops" {
++    var out: [7]u32 = undefined;
++    // Longer match (k=6) earlier beats shorter recent match (k=4)
++    const hist = [_]u32{
++        1, 2, 3, 4, 5, 6, 100, 101, 102, 103, 104, 105, 106,
++        9, 9, 3, 4, 5, 6, 200, 201, 202, 203, 204, 205, 206,
++        1, 2, 3, 4, 5, 6,
++    };
++    const k = suffixLookup(&hist, 6, 4, 1000, &out);
++    try std.testing.expectEqual(@as(?usize, 6), k);
++    try std.testing.expectEqualSlices(u32, &.{ 100, 101, 102, 103, 104, 105, 106 }, &out);
++
++    // Equal length k=4 prefers most recent occurrence
++    const hist2 = [_]u32{
++        10, 20, 30, 40, 111, 112, 113, 114, 115, 116, 117,
++        99, 10, 20, 30, 40, 211, 212, 213, 214, 215, 216, 217,
++        88, 10, 20, 30, 40,
++    };
++    try std.testing.expectEqual(@as(?usize, 4), suffixLookup(&hist2, 40, 4, 1000, &out));
++    try std.testing.expectEqualSlices(u32, &.{ 211, 212, 213, 214, 215, 216, 217 }, &out);
++
++    // Period-1 repetition only (avail < 2) falls back to DFlash2
++    const loop1 = [_]u32{ 7, 7, 7, 7, 7 };
++    try std.testing.expectEqual(@as(?usize, null), suffixLookup(&loop1, 7, 4, 1000, &out));
++
++    // Period-2 self-overlapping continuation (avail = 2) wraps cleanly
++    const loop2 = [_]u32{ 1, 2, 1, 2, 1, 2 };
++    try std.testing.expectEqual(@as(?usize, 4), suffixLookup(&loop2, 2, 4, 1000, &out));
++    try std.testing.expectEqualSlices(u32, &.{ 1, 2, 1, 2, 1, 2, 1 }, &out);
++
++    // Pending mismatch or out-of-vocab continuation falls back cleanly
++    try std.testing.expectEqual(@as(?usize, null), suffixLookup(&hist, 999, 4, 1000, &out));
++    try std.testing.expectEqual(@as(?usize, null), suffixLookup(&hist, 6, 4, 50, &out));
++}

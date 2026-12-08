@@ -1,0 +1,22 @@
+# Inkling-2-Mini v6p Ordered Engine Patch Stack (18 Patches)
+# Apply sequentially (`git apply` / `patch -p1`) in exact order on top of the
+# TensorFold v3.5 + shared-kv-v6h (0054-0061) base tree (rejected 0064 omitted).
+
+01  0062-v6i-suffix-lookup-spec.patch        Suffix-lookup + DFlash2 hybrid speculative decoding (bit-exact; +27-36% codebase-edit decode)
+02  0063-v6i-nvme-kv-cache.patch             Content-addressed persistent NVMe KV cache across restarts (opt-in via TF_INKLING2_KV_DISK_DIR)
+03  0065-v6j-sm120-op-profiler.patch         Zero-overhead opt-in per-kernel SM120 decode profiler (TF_INKLING2_OP_PROFILE=1 when profiling)
+04  0066-v6j-sm120-loop-gate-decode.patch    Loop-gate decode kernel hook (LOOP_V2 defaulted OFF in 0076; kept as patch dependency for 0077)
+05  0067-v6j-sm120-auto-occupancy.patch      SM120 auto-occupancy & DFLASH_CHUNKS / QMMF_HALF_BELOW hooks (0075 fixes scratch_chunks)
+06  0068-v6j-prompt-rows-dynamic.patch       Dynamic TF_INKLING2_PROMPT_ROWS (4096 on RTX 5090; 8192 on RTX PRO 6000 for +9.3% 128K prefill)
+07  0069-v6j-two-phase-answer-temp.patch     Two-phase answer temperature (TF_INKLING2_ANSWER_TEMP=0.0: t=1.0 thinking -> greedy answer/tool JSON)
+08  0070-v6j-auto-think-landing.patch        Soft thinking_budget = max_tokens - reserve landing (TF_INKLING2_AUTO_THINK_LANDING=1)
+09  0071-v6k-sm120-sliding-attn-decode.patch SLIDING_V2=1 SM120 sliding-window attention decode (2.08-2.14x faster attn_sliding, bit-exact)
+10  0072-v6k-suffix-depth-and-nvme-pread.patch Deeper suffix draft (11 on 5090, 15 on 6000) + multi-threaded pread NVMe restore (10.89x vs cold)
+11  0073-v6l-sm120-moe-decode.patch          SM120 MoE decode base (MOE_V2 defaulted OFF in 0076; required as patch base for 0077 COMBINE_V2)
+12  0074-v6l-sm120-norm-qkv-conv.patch       CONV_V2=1 + QKV_V2=1 fused SM120 norm/QKV/conv decode (+3.9-4.5% composite, bit-exact)
+13  0075-v6l-fix-graph-not-permitted.patch   Self-healing CUDA graph cache (WIDE_GRAPH_CAP=48, evict-before-capture, eager fallback; 0 crashes)
+14  0076-v6m-moe-glue-and-defaults.patch     Defaults MOE_V2=0 & LOOP_V2=0; adds MOE_GLUE_V2 & EXPERTS_SM120 (both rejected -> keep 0)
+15  0077-v6n-clean-defaults-and-oproj.patch  Defaults MOE_GLUE_V2=0; exposes TF_INKLING2_COMBINE_V2=1 (bit-exact SM120 combine kernel)
+16  0078-v6o-fix-auto-answer-max.patch       Removes 0070 artificial answer_max=4096 clamp so early-ending thoughts keep full max_tokens headroom
+17  0079-v6p-adaptive-effort-budget.patch    Native reasoning_effort="auto" (KV-prefix-safe max template + dynamic uncertainty/cue tier promotion)
+18  0080-v6p-fix-stream-test-slice.patch     Fixes Zig 0.14 typed slice coercion (&[_]u32{...}) in stream.zig adaptive effort unit tests (2,875/2,875 PASS)

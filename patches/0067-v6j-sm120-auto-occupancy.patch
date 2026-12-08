@@ -1,0 +1,437 @@
+diff --git a/zig/kernels/cuda/inkling2/dflash.cu b/zig/kernels/cuda/inkling2/dflash.cu
+index 99c7324..3179826 100644
+--- a/zig/kernels/cuda/inkling2/dflash.cu
++++ b/zig/kernels/cuda/inkling2/dflash.cu
+@@ -152,9 +152,10 @@ extern "C" __global__ void __launch_bounds__(64) tf_ink2d_ctx_kv_batch(const __n
+ }
+ 
+ // Each block's 8 rows attend (non-causally) to their ring's window (max(from, p - 2047) .. start - 1) and all 8 block
+-// keys, split over CH key chunks (running max, sum, fp32 output), merged by tf_ink2d_attn_merge.
+-// grid (S, KVH, CH), 256 threads: a warp a block row, its 4 query heads of this key head.
+-extern "C" __global__ void __launch_bounds__(256) tf_ink2d_attn_part(const __nv_bfloat16* __restrict__ q, const __nv_bfloat16* __restrict__ kb,
++// keys, split over CH_N key chunks (running max, sum, fp32 output), merged by tf_ink2d_attn_merge*.
++// grid (S, KVH, CH_N), 256 threads: a warp a block row, its 4 query heads of this key head.
++template <int CH_N>
++__device__ __forceinline__ void attnPartBody(const __nv_bfloat16* __restrict__ q, const __nv_bfloat16* __restrict__ kb,
+         const __nv_bfloat16* __restrict__ vb, const uint64_t* __restrict__ rings, const long long* __restrict__ starts,
+         const long long* __restrict__ froms, int layer, float scale, float* __restrict__ pm, float* __restrict__ pl,
+         float* __restrict__ pacc) {
+@@ -166,7 +167,7 @@ extern "C" __global__ void __launch_bounds__(256) tf_ink2d_attn_part(const __nv_
+     if (lo < froms[s]) lo = froms[s];
+     if (lo < 0) lo = 0;
+     const long long n_ctx = start > lo ? start - lo : 0;
+-    const long long T = n_ctx + BLOCK, L = (T + CH - 1) / CH;
++    const long long T = n_ctx + BLOCK, L = (T + CH_N - 1) / CH_N;
+     const long long n0 = (long long)c * L, n1 = n0 + L < T ? n0 + L : T;
+     float qv[4][4], m[4], l[4], acc[4][4];
+     for (int h = 0; h < 4; ++h) {
+@@ -205,7 +206,7 @@ extern "C" __global__ void __launch_bounds__(256) tf_ink2d_attn_part(const __nv_
+         }
+     }
+     for (int h = 0; h < 4; ++h) {
+-        const long long at = ((long long)r * QH + kh * 4 + h) * CH + c;
++        const long long at = ((long long)r * QH + kh * 4 + h) * CH_N + c;
+         float* pa = pacc + at * HD + lane * 4;
+         for (int i = 0; i < 4; ++i) pa[i] = acc[h][i];
+         if (lane == 0) {
+@@ -215,9 +216,24 @@ extern "C" __global__ void __launch_bounds__(256) tf_ink2d_attn_part(const __nv_
+     }
+ }
+ 
++extern "C" __global__ void __launch_bounds__(256) tf_ink2d_attn_part(const __nv_bfloat16* __restrict__ q, const __nv_bfloat16* __restrict__ kb,
++        const __nv_bfloat16* __restrict__ vb, const uint64_t* __restrict__ rings, const long long* __restrict__ starts,
++        const long long* __restrict__ froms, int layer, float scale, float* __restrict__ pm, float* __restrict__ pl,
++        float* __restrict__ pacc) {
++    attnPartBody<CH>(q, kb, vb, rings, starts, froms, layer, scale, pm, pl, pacc);
++}
++
++extern "C" __global__ void __launch_bounds__(256) tf_ink2d_attn_part_32(const __nv_bfloat16* __restrict__ q, const __nv_bfloat16* __restrict__ kb,
++        const __nv_bfloat16* __restrict__ vb, const uint64_t* __restrict__ rings, const long long* __restrict__ starts,
++        const long long* __restrict__ froms, int layer, float scale, float* __restrict__ pm, float* __restrict__ pl,
++        float* __restrict__ pacc) {
++    attnPartBody<32>(q, kb, vb, rings, starts, froms, layer, scale, pm, pl, pacc);
++}
++
+ // D2.4: Shared-tile ring attention: all 8 warps cooperatively stage 16 K/V rows in shared memory (1x global load
+ // instead of 8x), covering the widest window (row 0's lo) and masking positions before each row's own lo_j.
+-extern "C" __global__ void __launch_bounds__(256) tf_ink2d_attn_part_sh(const __nv_bfloat16* __restrict__ q, const __nv_bfloat16* __restrict__ kb,
++template <int CH_N>
++__device__ __forceinline__ void attnPartShBody(const __nv_bfloat16* __restrict__ q, const __nv_bfloat16* __restrict__ kb,
+         const __nv_bfloat16* __restrict__ vb, const uint64_t* __restrict__ rings, const long long* __restrict__ starts,
+         const long long* __restrict__ froms, int layer, float scale, float* __restrict__ pm, float* __restrict__ pl,
+         float* __restrict__ pacc) {
+@@ -235,7 +251,7 @@ extern "C" __global__ void __launch_bounds__(256) tf_ink2d_attn_part_sh(const __
+     if (lo_j < from) lo_j = from;
+     if (lo_j < 0) lo_j = 0;
+     const long long n_ctx = start > lo0 ? start - lo0 : 0;
+-    const long long T = n_ctx + BLOCK, L = (T + CH - 1) / CH;
++    const long long T = n_ctx + BLOCK, L = (T + CH_N - 1) / CH_N;
+     const long long n0 = (long long)c * L, n1 = n0 + L < T ? n0 + L : T;
+     float qv[4][4], m[4], l[4], acc[4][4];
+     for (int h = 0; h < 4; ++h) {
+@@ -289,7 +305,7 @@ extern "C" __global__ void __launch_bounds__(256) tf_ink2d_attn_part_sh(const __
+         __syncthreads();
+     }
+     for (int h = 0; h < 4; ++h) {
+-        const long long at = ((long long)r * QH + kh * 4 + h) * CH + c;
++        const long long at = ((long long)r * QH + kh * 4 + h) * CH_N + c;
+         float* pa = pacc + at * HD + lane * 4;
+         for (int i = 0; i < 4; ++i) pa[i] = acc[h][i];
+         if (lane == 0) {
+@@ -299,15 +315,30 @@ extern "C" __global__ void __launch_bounds__(256) tf_ink2d_attn_part_sh(const __
+     }
+ }
+ 
++extern "C" __global__ void __launch_bounds__(256) tf_ink2d_attn_part_sh(const __nv_bfloat16* __restrict__ q, const __nv_bfloat16* __restrict__ kb,
++        const __nv_bfloat16* __restrict__ vb, const uint64_t* __restrict__ rings, const long long* __restrict__ starts,
++        const long long* __restrict__ froms, int layer, float scale, float* __restrict__ pm, float* __restrict__ pl,
++        float* __restrict__ pacc) {
++    attnPartShBody<CH>(q, kb, vb, rings, starts, froms, layer, scale, pm, pl, pacc);
++}
++
++extern "C" __global__ void __launch_bounds__(256) tf_ink2d_attn_part_sh_32(const __nv_bfloat16* __restrict__ q, const __nv_bfloat16* __restrict__ kb,
++        const __nv_bfloat16* __restrict__ vb, const uint64_t* __restrict__ rings, const long long* __restrict__ starts,
++        const long long* __restrict__ froms, int layer, float scale, float* __restrict__ pm, float* __restrict__ pl,
++        float* __restrict__ pacc) {
++    attnPartShBody<32>(q, kb, vb, rings, starts, froms, layer, scale, pm, pl, pacc);
++}
++
+ // The chunks' partials of row r, head h into o[r][h] (bf16). grid (R, QH), 128 threads (a thread a dim).
+-extern "C" __global__ void __launch_bounds__(128) tf_ink2d_attn_merge(const float* __restrict__ pm, const float* __restrict__ pl,
+-                                                                      const float* __restrict__ pacc, __nv_bfloat16* __restrict__ o) {
++template <int CH_N>
++__device__ __forceinline__ void attnMergeBody(const float* __restrict__ pm, const float* __restrict__ pl,
++                                              const float* __restrict__ pacc, __nv_bfloat16* __restrict__ o) {
+     const int r = blockIdx.x, h = blockIdx.y, d = threadIdx.x;
+-    const long long base = ((long long)r * QH + h) * CH;
++    const long long base = ((long long)r * QH + h) * CH_N;
+     float m = -INFINITY;
+-    for (int c = 0; c < CH; ++c) m = fmaxf(m, pm[base + c]);
++    for (int c = 0; c < CH_N; ++c) m = fmaxf(m, pm[base + c]);
+     float l = 0.f, a = 0.f;
+-    for (int c = 0; c < CH; ++c) {
++    for (int c = 0; c < CH_N; ++c) {
+         const float w = __expf(pm[base + c] - m);
+         l += pl[base + c] * w;
+         a += pacc[(base + c) * HD + d] * w;
+@@ -315,6 +346,16 @@ extern "C" __global__ void __launch_bounds__(128) tf_ink2d_attn_merge(const floa
+     o[(long long)r * QH * HD + h * HD + d] = tobf(a / l);
+ }
+ 
++extern "C" __global__ void __launch_bounds__(128) tf_ink2d_attn_merge(const float* __restrict__ pm, const float* __restrict__ pl,
++                                                                      const float* __restrict__ pacc, __nv_bfloat16* __restrict__ o) {
++    attnMergeBody<CH>(pm, pl, pacc, o);
++}
++
++extern "C" __global__ void __launch_bounds__(128) tf_ink2d_attn_merge_32(const float* __restrict__ pm, const float* __restrict__ pl,
++                                                                         const float* __restrict__ pacc, __nv_bfloat16* __restrict__ o) {
++    attnMergeBody<32>(pm, pl, pacc, o);
++}
++
+ // A head row's 16 largest logits as ids and fp32 values: per-chunk part, then merge; ties keep the lower id.
+ namespace {
+ constexpr int CHUNK_COLS = 4096;
+diff --git a/zig/src/cuda/qmmf.zig b/zig/src/cuda/qmmf.zig
+index 12d9f15..32659d2 100644
+--- a/zig/src/cuda/qmmf.zig
++++ b/zig/src/cuda/qmmf.zig
+@@ -126,8 +126,22 @@ pub fn halfShared(mode: Mode) u32 {
+ /// MXFP8/BF16 decode calls take half tiles below this many 64-column blocks (TF_QMMF_HALF_BELOW; 0 never): same sums.
+ pub const half_below_default: usize = 96;
+ 
+-fn halfBelow() !usize {
+-    return @import("sys").environment.read(usize, "TF_QMMF_HALF_BELOW", half_below_default);
++/// On wide SM120+ GPUs (sms >= 96), scale default half_below to min(480, sms * 2) so 144-CTA decode projections (wo)
++/// take the 32-column half tile (288 CTAs) while wider fused matmul3 calls (540 CTAs) stay on single-launch matmul3.
++pub fn halfBelowDefault(sms: usize) usize {
++    return if (sms >= 96) @min(@as(usize, 480), sms * 2) else half_below_default;
++}
++
++fn deviceSms(d: *const Driver) usize {
++    var dev: abi.Device = 0;
++    var sms: c_int = 0;
++    if (d.api.cuCtxGetDevice(&dev) != abi.success) return 0;
++    if (d.api.cuDeviceGetAttribute(&sms, .multiprocessor_count, dev) != abi.success or sms <= 0) return 0;
++    return @intCast(sms);
++}
++
++fn halfBelow(sms: usize) !usize {
++    return @import("sys").environment.read(usize, "TF_QMMF_HALF_BELOW", halfBelowDefault(sms));
+ }
+ 
+ pub fn halfModeIndex(mode: Mode) ?usize {
+@@ -253,7 +267,7 @@ pub const Lane = struct {
+             try f.allowDynamicShared(sharedBytes(mode, bm));
+             l.three[mi][ti * 2 + ci] = f;
+         };
+-        l.half_below = try halfBelow();
++        l.half_below = try halfBelow(deviceSms(d));
+         return l;
+     }
+ 
+@@ -656,3 +670,12 @@ test "a cut weight pinned to the whole weight's K slices plans as the whole one
+     try std.testing.expectEqual(@as(u32, 4), (try pinned(cut, 4)).sk); // 40 groups: 10 a slice
+     for ([_]u32{ 0, 3, 8, 16 }) |bad| try std.testing.expectError(error.BadSplit, pinned(cut, bad)); // 8: 5 a slice
+ }
++
++test "qmmf: halfBelowDefault scales on sms >= 96 and caps at 480" {
++    try std.testing.expectEqual(@as(usize, 96), halfBelowDefault(0));
++    try std.testing.expectEqual(@as(usize, 96), halfBelowDefault(48));
++    try std.testing.expectEqual(@as(usize, 192), halfBelowDefault(96));
++    try std.testing.expectEqual(@as(usize, 340), halfBelowDefault(170));
++    try std.testing.expectEqual(@as(usize, 376), halfBelowDefault(188));
++    try std.testing.expectEqual(@as(usize, 480), halfBelowDefault(300));
++}
+diff --git a/zig/src/families/inkling2/mini_dflash.zig b/zig/src/families/inkling2/mini_dflash.zig
+index e4148c5..bc4c34a 100644
+--- a/zig/src/families/inkling2/mini_dflash.zig
++++ b/zig/src/families/inkling2/mini_dflash.zig
+@@ -259,6 +259,9 @@ const Kernels = struct {
+     attn_part: cuda.Function,
+     attn_part_sh: cuda.Function,
+     attn_merge: cuda.Function,
++    attn_part_32: cuda.Function,
++    attn_part_sh_32: cuda.Function,
++    attn_merge_32: cuda.Function,
+     top16_part: cuda.Function,
+     top16_part_radix: cuda.Function,
+     top16_merge: cuda.Function,
+@@ -275,7 +278,7 @@ const Kernels = struct {
+         var k: Kernels = undefined;
+         k.mod = mod;
+         k.mtp = mtp;
+-        inline for (.{ "norm", "conv", "swiglu", "block_qkv", "ctx_kv", "ctx_kv_batch", "attn_part", "attn_part_sh", "attn_merge", "top16_part", "top16_part_radix", "top16_merge", "select" }) |name| {
++        inline for (.{ "norm", "conv", "swiglu", "block_qkv", "ctx_kv", "ctx_kv_batch", "attn_part", "attn_part_sh", "attn_merge", "attn_part_32", "attn_part_sh_32", "attn_merge_32", "top16_part", "top16_part_radix", "top16_merge", "select" }) |name| {
+             @field(k, name) = try mod.function("tf_ink2d_" ++ name);
+         }
+         k.amax = try mtp.function("tf_ink2m_amax");
+@@ -747,9 +750,10 @@ pub const Drafter = struct {
+         x.pi = try x.alloc(M * chunks * top * 4);
+         x.cand = try x.alloc(M * 2 * top * 4);
+         x.g = try x.alloc(M * rank * 4);
+-        x.pm = try x.alloc(M * q_heads * attn_chunks * 4);
+-        x.pl = try x.alloc(M * q_heads * attn_chunks * 4);
+-        x.pacc = try x.alloc(M * q_heads * attn_chunks * head_dim * 4);
++        const scratch_chunks: usize = if ((attnChunksEnv() orelse 0) == 32) 32 else attn_chunks;
++        x.pm = try x.alloc(M * q_heads * scratch_chunks * 4);
++        x.pl = try x.alloc(M * q_heads * scratch_chunks * 4);
++        x.pacc = try x.alloc(M * q_heads * scratch_chunks * head_dim * 4);
+         x.ids = try x.alloc(M * 4);
+         x.bpos = try x.alloc(M * 4);
+         x.rings = try x.alloc(max_batch * 8);
+@@ -1125,11 +1129,16 @@ pub const Drafter = struct {
+                 a.add(@as(i32, @intCast(li)));
+                 a.add(@as(f32, 1.0 / @sqrt(@as(f32, head_dim))));
+                 for ([_]u64{ x.pm, x.pl, x.pacc }) |v| a.add(v);
+-                const attn_fn = if (sharedAttnOn()) x.k.attn_part_sh else x.k.attn_part;
+-                try go(attn_fn, x.s, .{ .x = @intCast(S), .y = kv_heads, .z = attn_chunks }, 256, &a);
++                const ch = attnChunksFor(attnChunksEnvRaw(), x.tk.attn.sms, S);
++                const use32 = ch == 32;
++                const attn_fn = if (use32)
++                    (if (sharedAttnOn()) x.k.attn_part_sh_32 else x.k.attn_part_32)
++                else
++                    (if (sharedAttnOn()) x.k.attn_part_sh else x.k.attn_part);
++                try go(attn_fn, x.s, .{ .x = @intCast(S), .y = kv_heads, .z = ch }, 256, &a);
+                 var b: cuda.Args = .{};
+                 for ([_]u64{ x.pm, x.pl, x.pacc, x.att }) |v| b.add(v);
+-                try go(x.k.attn_merge, x.s, .{ .x = @intCast(M), .y = q_heads }, head_dim, &b);
++                try go(if (use32) x.k.attn_merge_32 else x.k.attn_merge, x.s, .{ .x = @intCast(M), .y = q_heads }, head_dim, &b);
+             }
+             try x.mm_(x.att, q_width, M, l.o, x.a);
+             try x.conv(x.a, 1, l.a_base + 2 * H * 2, x.x, true, M);
+@@ -1387,6 +1396,38 @@ fn admit(gpa: std.mem.Allocator, io: std.Io, dir: []const u8) !void {
+     if (!ok) return error.UnsupportedDFlash2Config;
+ }
+ 
++fn attnChunksEnvRaw() ?[]const u8 {
++    return if (std.c.getenv("TF_INKLING2_DFLASH_CHUNKS")) |e| std.mem.span(e) else null;
++}
++
++fn attnChunksEnv() ?u32 {
++    const raw = attnChunksEnvRaw() orelse return null;
++    if (std.mem.eql(u8, raw, "32")) return 32;
++    if (std.mem.eql(u8, raw, "16")) return 16;
++    return null;
++}
++
++/// TF_INKLING2_DFLASH_CHUNKS=16|32: override DFlash2 attention chunks. Default on SM120 (sms >= 96): 32 chunks when
++/// S * kv_heads * 16 < sms (S=1: 128 -> 256 CTAs with zero extra VRAM), 16 chunks otherwise.
++pub fn attnChunksFor(env_val: ?[]const u8, sms: u32, streams: usize) u32 {
++    if (env_val) |raw| {
++        if (std.mem.eql(u8, raw, "32")) return 32;
++        if (std.mem.eql(u8, raw, "16")) return 16;
++    }
++    if (sms >= 96 and streams * kv_heads * attn_chunks < sms and streams * 2 <= max_batch) return 32;
++    return attn_chunks;
++}
++
++test "dflash: attnChunksFor doubles S=1 chunks on SM120 and honors TF_INKLING2_DFLASH_CHUNKS" {
++    try std.testing.expectEqual(@as(u32, 16), attnChunksFor(null, 48, 1));
++    try std.testing.expectEqual(@as(u32, 32), attnChunksFor(null, 170, 1));
++    try std.testing.expectEqual(@as(u32, 32), attnChunksFor(null, 188, 1));
++    try std.testing.expectEqual(@as(u32, 16), attnChunksFor(null, 170, 2));
++    try std.testing.expectEqual(@as(u32, 16), attnChunksFor(null, 188, 8));
++    try std.testing.expectEqual(@as(u32, 16), attnChunksFor("16", 170, 1));
++    try std.testing.expectEqual(@as(u32, 32), attnChunksFor("32", 48, 8));
++}
++
+ /// TF_INKLING2_DFLASH2_TOP16_RADIX=0: disable radix top-16 selector in DFlash2.
+ fn top16RadixOn() bool {
+     const S = struct {
+diff --git a/zig/src/families/inkling2/mini_model.zig b/zig/src/families/inkling2/mini_model.zig
+index 0a17d15..774267c 100644
+--- a/zig/src/families/inkling2/mini_model.zig
++++ b/zig/src/families/inkling2/mini_model.zig
+@@ -78,14 +78,14 @@ pub const Kernels = struct {
+         k.lane = try cuda.qmmf.Lane.load(d, (try ctx.capability()) / 10);
+         errdefer k.lane.unload();
+         // decode projections as dependent launches: their weight prologue overlaps the previous kernel's tail
+-        // (qmmf_kernel waits on the grid before it reads its inputs); TF_INKLING2_PDL=1 (measured <1% on GB10, so off)
++        // (qmmf_kernel waits on the grid before it reads its inputs); auto-ON on SM120+ (sms >= 96), TF_INKLING2_PDL=0: off
+         // qmmf's SM12x bf16 prompt tile for wide prompt projections (+6% prefill on GB10); TF_INKLING2_PROMPT_TILE=0: off
+         const tile = if (std.c.getenv("TF_INKLING2_PROMPT_TILE")) |v| v[0] != '0' else true;
+         if (tile) try k.lane.loadPrompt(d);
+-        k.lane.pdl = if (std.c.getenv("TF_INKLING2_PDL")) |v| v[0] == '1' else false;
++        const sms: usize = @intCast(try ctx.attribute(.multiprocessor_count));
++        k.lane.pdl = pdlOn(sms);
+         k.dense = try cuda.dense_rows.DenseRows.load(d);
+         errdefer k.dense.unload();
+-        const sms: usize = @intCast(try ctx.attribute(.multiprocessor_count));
+         k.attn.sms = @intCast(sms);
+         k.nv = try cuda.experts.Nvfp4Experts.load(d, sms);
+         errdefer k.nv.unload();
+@@ -134,8 +134,26 @@ pub const Kernels = struct {
+     pub fn experts(k: *const Kernels) cuda.experts.Grouped {
+         return .{ .nvfp4 = &k.nv, .mxfp8 = &k.mx };
+     }
++
++    pub fn pdlFor(value: ?[]const u8, sms: usize) bool {
++        if (value) |v| return v.len > 0 and v[0] != '0';
++        return sms >= 96;
++    }
++
++    fn pdlOn(sms: usize) bool {
++        return pdlFor(if (std.c.getenv("TF_INKLING2_PDL")) |v| std.mem.span(v) else null, sms);
++    }
+ };
+ 
++test "mini_model: pdlFor auto-enables on sms >= 96 and honors TF_INKLING2_PDL" {
++    try std.testing.expect(!Kernels.pdlFor(null, 48));
++    try std.testing.expect(Kernels.pdlFor(null, 96));
++    try std.testing.expect(Kernels.pdlFor(null, 170));
++    try std.testing.expect(Kernels.pdlFor(null, 188));
++    try std.testing.expect(!Kernels.pdlFor("0", 188));
++    try std.testing.expect(Kernels.pdlFor("1", 48));
++}
++
+ /// The forward's device scratch, sized for `prompt_rows` rows (decode rounds use the first `round_rows`).
+ pub const Scratch = struct {
+     ids: u64, // int32 [R]
+diff --git a/zig/src/families/inkling2/ops.zig b/zig/src/families/inkling2/ops.zig
+index 45fcaa3..1dbd887 100644
+--- a/zig/src/families/inkling2/ops.zig
++++ b/zig/src/families/inkling2/ops.zig
+@@ -95,6 +95,7 @@ pub const Kernels = struct {
+     vis_ls_add: cuda.Function,
+     vis_splice: cuda.Function,
+     slide_copy: cuda.Function,
++    sms: u32 = 0,
+ 
+     pub fn load(d: *const cuda.Driver) !Kernels {
+         if (!cuda.kernels.available) return error.BuiltWithoutKernels;
+@@ -143,6 +144,7 @@ pub const Kernels = struct {
+             .lazy_x = .{ try mod.function("tf_ink2_lazy_exact_x"), try mod.function("tf_ink2_lazy_full_x") },
+             .headx = try bf16x.load(mod),
+             .bf16x_unpack = try mod.function("tf_ink2_bf16x_unpack"),
++            .sms = deviceSms(d),
+         };
+     }
+ 
+@@ -153,6 +155,18 @@ pub const Kernels = struct {
+     }
+ };
+ 
++fn deviceSms(d: *const cuda.Driver) u32 {
++    var dev: cuda.abi.Device = 0;
++    var sms: c_int = 0;
++    if (d.api.cuCtxGetDevice(&dev) != cuda.abi.success) return 0;
++    if (d.api.cuDeviceGetAttribute(&sms, .multiprocessor_count, dev) != cuda.abi.success or sms <= 0) return 0;
++    return @intCast(sms);
++}
++
++pub fn lazyGrid(sms: u32, mult: u32, floor: u32) u32 {
++    return @max(floor, sms * mult);
++}
++
+ fn int(x: anytype) i32 {
+     return @intCast(x);
+ }
+@@ -426,6 +440,10 @@ pub fn lazyHead(k: *const Kernels, lane: cuda.qmmf.Lane, s: cuda.Stream, z: Lazy
+         try go(k.lazy[1], s, .{ .x = @intCast(rows) }, 256, &a);
+     }
+     try lane.matmulOut(s, x, h, rows, z.proxy, logits, .f32, part);
++    const g2 = lazyGrid(k.sms, 2, 96);
++    const g4 = lazyGrid(k.sms, 4, 192);
++    const fill_blocks: u32 = @intCast(std.math.divCeil(usize, rows * v, 256) catch unreachable);
++    const g8 = @max(@as(u32, 1), @min(lazyGrid(k.sms, 8, 384), fill_blocks));
+     {
+         var a: cuda.Args = .{};
+         for ([_]u64{ logits, z.delta, z.xn }) |p| a.add(p);
+@@ -435,8 +453,8 @@ pub fn lazyHead(k: *const Kernels, lane: cuda.qmmf.Lane, s: cuda.Stream, z: Lazy
+         a.add(z.lg);
+         a.add(z.info);
+         a.add(cap);
+-        try go(k.lazy[2], s, .{ .x = 96, .y = @intCast(rows) }, 256, &a);
+-        try go(k.lazy[7], s, .{ .x = 96, .y = @intCast(rows) }, 256, &a);
++        try go(k.lazy[2], s, .{ .x = g2, .y = @intCast(rows) }, 256, &a);
++        try go(k.lazy[7], s, .{ .x = g2, .y = @intCast(rows) }, 256, &a);
+     }
+     {
+         var a: cuda.Args = .{};
+@@ -450,13 +468,13 @@ pub fn lazyHead(k: *const Kernels, lane: cuda.qmmf.Lane, s: cuda.Stream, z: Lazy
+         a.add(z.count);
+         a.add(z.info);
+         a.add(cap);
+-        try go(k.lazy[3], s, .{ .x = 96, .y = @intCast(rows) }, 256, &a);
++        try go(k.lazy[3], s, .{ .x = g2, .y = @intCast(rows) }, 256, &a);
+     }
+     {
+         var a: cuda.Args = .{};
+         a.add(logits);
+         a.add(@as(i64, @intCast(rows * v)));
+-        try go(k.lazy[4], s, .{ .x = 384 }, 256, &a);
++        try go(k.lazy[4], s, .{ .x = g8 }, 256, &a);
+     }
+     if (hx) |c| {
+         var a: cuda.Args = .{};
+@@ -484,7 +502,7 @@ pub fn lazyHead(k: *const Kernels, lane: cuda.qmmf.Lane, s: cuda.Stream, z: Lazy
+         b.add(int(rows));
+         b.add(logits);
+         b.add(cap);
+-        return go(k.lazy_x[1], s, .{ .x = 192 }, 128, &b);
++        return go(k.lazy_x[1], s, .{ .x = g4 }, 128, &b);
+     }
+     {
+         var a: cuda.Args = .{};
+@@ -514,7 +532,7 @@ pub fn lazyHead(k: *const Kernels, lane: cuda.qmmf.Lane, s: cuda.Stream, z: Lazy
+         a.add(int(rows));
+         a.add(logits);
+         a.add(cap);
+-        try go(k.lazy[6], s, .{ .x = 192 }, 128, &a);
++        try go(k.lazy[6], s, .{ .x = g4 }, 128, &a);
+     }
+ }
+ 
+@@ -606,3 +624,12 @@ pub fn visSplice(k: *const Kernels, s: cuda.Stream, dst: u64, src: u64, map: u64
+     try go(k.vis_splice, s, .{ .x = @intCast(rows) }, 256, &args);
+ }
+ 
++
++test "ops: lazyGrid keeps GB10 floors and scales proportionally with SM count" {
++    try std.testing.expectEqual(@as(u32, 96), lazyGrid(0, 2, 96));
++    try std.testing.expectEqual(@as(u32, 96), lazyGrid(48, 2, 96));
++    try std.testing.expectEqual(@as(u32, 340), lazyGrid(170, 2, 96));
++    try std.testing.expectEqual(@as(u32, 376), lazyGrid(188, 2, 96));
++    try std.testing.expectEqual(@as(u32, 680), lazyGrid(170, 4, 192));
++    try std.testing.expectEqual(@as(u32, 1504), lazyGrid(188, 8, 384));
++}

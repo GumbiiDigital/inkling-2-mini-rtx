@@ -1,0 +1,251 @@
+From da79a6f8b72d133f6060b44684422c14b26b90a7 Mon Sep 17 00:00:00 2001
+From: Antigravity W3-B <w3b@local>
+Date: Mon, 7 Dec 2026 06:06:36 +0000
+Subject: [PATCH] v6n: default MOE_GLUE_V2 OFF, isolate COMBINE_V2, and add
+ RT=16 single-weight-load LOOP_LIN_V2/LOOP_DOWN_V2 (0077)
+
+---
+ zig/kernels/cuda/inkling2/loop.cu  |  8 +++++
+ zig/src/cuda/moe_glue.zig          | 33 +++++++------------
+ zig/src/families/inkling2/loop.zig | 51 +++++++++++++++++++++++++++---
+ zig/src/families/inkling2/ops.zig  | 16 ++++++----
+ 4 files changed, 76 insertions(+), 32 deletions(-)
+
+diff --git a/zig/kernels/cuda/inkling2/loop.cu b/zig/kernels/cuda/inkling2/loop.cu
+index e44d1af..d437ef8 100644
+--- a/zig/kernels/cuda/inkling2/loop.cu
++++ b/zig/kernels/cuda/inkling2/loop.cu
+@@ -779,6 +779,10 @@ extern "C" __global__ void __launch_bounds__(32) tf_ink2_loop_gate_down_v2_r4(co
+     gateDownV2<4>(a, xs);
+ }
+ 
++extern "C" __global__ void __launch_bounds__(32) tf_ink2_loop_gate_down_v2_r16(const LoopGateArgs a, const uint16_t* xs) {
++    gateDownV2<16>(a, xs);
++}
++
+ // gate_lin_32: 1 warp (32 threads) per (row tile of RT rows, gate g, 32 output columns), staging 32 forget then 32 gain
+ // rows via coalesced 16-byte uint4 loads (4 rows x 128B per step) into padded [32][33] uint32 smem (zero bank conflicts),
+ // accumulating r = 0..63 in exact ascending order as tf_ink2_loop_gate_lin (rank == 64, H % 32 == 0).
+@@ -874,3 +878,7 @@ extern "C" __global__ void __launch_bounds__(kLin32) tf_ink2_loop_gate_lin_32_r1
+ extern "C" __global__ void __launch_bounds__(kLin32) tf_ink2_loop_gate_lin_32_r4(const LoopGateArgs a) {
+     gateLin32<4>(a);
+ }
++
++extern "C" __global__ void __launch_bounds__(kLin32) tf_ink2_loop_gate_lin_32_r16(const LoopGateArgs a) {
++    gateLin32<16>(a);
++}
+diff --git a/zig/src/cuda/moe_glue.zig b/zig/src/cuda/moe_glue.zig
+index eec8058..5ce83fc 100644
+--- a/zig/src/cuda/moe_glue.zig
++++ b/zig/src/cuda/moe_glue.zig
+@@ -37,23 +37,16 @@ pub const MoeGlue = struct {
+     topk_groups_fn: Function, // the score form, group-limited
+     combine_fn: Function,
+     combine_v2_fn: Function,
+-    glue_v2: bool,
+-
+-    fn deviceSms(d: *const Driver) usize {
+-        var dev: abi.Device = 0;
+-        var sms: c_int = 0;
+-        if (d.api.cuCtxGetDevice(&dev) != abi.success) return 0;
+-        if (d.api.cuDeviceGetAttribute(&sms, .multiprocessor_count, dev) != abi.success or sms <= 0) return 0;
+-        return @intCast(sms);
+-    }
++    combine_v2: bool,
+ 
+-    pub fn moeGlueV2For(value: ?[]const u8, sms: usize) bool {
++    /// TF_INKLING2_COMBINE_V2=1: opt-in vectorized 1-warp/64-col fp32->bf16 MoE combine (default OFF; isolated from MOE_GLUE_V2).
++    pub fn combineV2For(value: ?[]const u8) bool {
+         if (value) |v| return v.len > 0 and v[0] != '0';
+-        return sms >= 96;
++        return false;
+     }
+ 
+-    fn moeGlueV2On(sms: usize) bool {
+-        return moeGlueV2For(if (std.c.getenv("TF_INKLING2_MOE_GLUE_V2")) |v| std.mem.span(v) else null, sms);
++    fn combineV2On() bool {
++        return combineV2For(if (std.c.getenv("TF_INKLING2_COMBINE_V2")) |v| std.mem.span(v) else null);
+     }
+ 
+     pub fn load(d: *const Driver) !MoeGlue {
+@@ -69,7 +62,7 @@ pub const MoeGlue = struct {
+             .topk_groups_fn = try mod.function("tf_moe_topk_sigmoid_score_groups"),
+             .combine_fn = try mod.function("tf_moe_combine"),
+             .combine_v2_fn = try mod.function("tf_moe_combine_f32_bf16_v2"),
+-            .glue_v2 = moeGlueV2On(deviceSms(d)),
++            .combine_v2 = combineV2On(),
+         };
+     }
+ 
+@@ -126,7 +119,7 @@ pub const MoeGlue = struct {
+     /// out [rows, dims] = the sum, in slot order, of w [rows, slots] (fp32) times y [rows, slots, dims].
+     pub fn combine(g: *const MoeGlue, s: Stream, y: u64, y_kind: Kind, w: u64, out: u64, out_kind: Kind, rows: usize, slots: usize, dims: usize) !void {
+         if (rows == 0) return;
+-        if (g.glue_v2 and y_kind == .f32 and out_kind == .bf16 and dims % 2 == 0 and rows <= 32) {
++        if (g.combine_v2 and y_kind == .f32 and out_kind == .bf16 and dims % 2 == 0 and rows <= 32) {
+             var a: launch_.Args = .{};
+             a.add(y);
+             a.add(w);
+@@ -204,10 +197,8 @@ test "moe glue: topk refuses a group-limited route before any launch, and admits
+     try std.testing.expectError(error.RouteOutOfRange, mg.topk(undefined, 0, null, r, 0, 0, 0));
+ }
+ 
+-test "moe glue: moeGlueV2For auto-enables on sms >= 96 and honors TF_INKLING2_MOE_GLUE_V2" {
+-    try std.testing.expect(!MoeGlue.moeGlueV2For(null, 48));
+-    try std.testing.expect(MoeGlue.moeGlueV2For(null, 96));
+-    try std.testing.expect(MoeGlue.moeGlueV2For(null, 170));
+-    try std.testing.expect(!MoeGlue.moeGlueV2For("0", 170));
+-    try std.testing.expect(MoeGlue.moeGlueV2For("1", 48));
++test "moe glue: combineV2For defaults OFF and honors TF_INKLING2_COMBINE_V2" {
++    try std.testing.expect(!MoeGlue.combineV2For(null));
++    try std.testing.expect(!MoeGlue.combineV2For("0"));
++    try std.testing.expect(MoeGlue.combineV2For("1"));
+ }
+diff --git a/zig/src/families/inkling2/loop.zig b/zig/src/families/inkling2/loop.zig
+index 15d51fc..d2f70f9 100644
+--- a/zig/src/families/inkling2/loop.zig
++++ b/zig/src/families/inkling2/loop.zig
+@@ -79,10 +79,14 @@ pub const Kernels = struct {
+     gate_tc: cuda.Function,
+     gate_down_v2_r1: cuda.Function,
+     gate_down_v2_r4: cuda.Function,
++    gate_down_v2_r16: cuda.Function,
+     gate_lin_32_r1: cuda.Function,
+     gate_lin_32_r4: cuda.Function,
++    gate_lin_32_r16: cuda.Function,
+     tiled: bool,
+     decode_v2: bool,
++    down_v2: bool,
++    lin_v2: bool,
+ 
+     pub fn load(d: *const cuda.Driver) !Kernels {
+         if (!cuda.kernels.available) return error.BuiltWithoutKernels;
+@@ -106,10 +110,14 @@ pub const Kernels = struct {
+             .gate_tc = try mod.function(if (if (std.c.getenv("TF_INKLING2_LOOP_TC_R1")) |e| e[0] != '0' else true) "tf_ink2_loop_gate_tc_r1" else "tf_ink2_loop_gate_tc"),
+             .gate_down_v2_r1 = try mod.function("tf_ink2_loop_gate_down_v2_r1"),
+             .gate_down_v2_r4 = try mod.function("tf_ink2_loop_gate_down_v2_r4"),
++            .gate_down_v2_r16 = try mod.function("tf_ink2_loop_gate_down_v2_r16"),
+             .gate_lin_32_r1 = try mod.function("tf_ink2_loop_gate_lin_32_r1"),
+             .gate_lin_32_r4 = try mod.function("tf_ink2_loop_gate_lin_32_r4"),
++            .gate_lin_32_r16 = try mod.function("tf_ink2_loop_gate_lin_32_r16"),
+             .tiled = tiledOn(),
+             .decode_v2 = decodeV2On(sms),
++            .down_v2 = loopDownV2On(),
++            .lin_v2 = loopLinV2On(),
+         };
+     }
+ 
+@@ -144,6 +152,27 @@ pub fn decodeV2For(value: ?[]const u8, sms: u32) bool {
+     return false;
+ }
+ 
++/// TF_INKLING2_LOOP_DOWN_V2=1: opt-in RT=16 single-weight-load gate_down_v2_r16 (64/192 CTAs, 1x weight read for B<=16).
++pub fn loopDownV2For(value: ?[]const u8) bool {
++    if (value) |v| return v.len > 0 and v[0] != '0';
++    return false;
++}
++
++fn loopDownV2On() bool {
++    return loopDownV2For(if (std.c.getenv("TF_INKLING2_LOOP_DOWN_V2")) |v| std.mem.span(v) else null);
++}
++
++/// TF_INKLING2_LOOP_LIN_V2=1: opt-in RT=16 single-weight-load gate_lin_32_r16 (72/216 CTAs vs 18/54, 1x weight read for B<=16).
++pub fn loopLinV2For(value: ?[]const u8) bool {
++    if (value) |v| return v.len > 0 and v[0] != '0';
++    return false;
++}
++
++fn loopLinV2On() bool {
++    return loopLinV2For(if (std.c.getenv("TF_INKLING2_LOOP_LIN_V2")) |v| std.mem.span(v) else null);
++}
++
++const decode_v2_r16_tile = 16;
+ const down_rows = 8; // loop.cu kDR
+ const down_ranks = 8 * 8; // kWarps * kDK
+ const lin_rows = 64; // loop.cu kLR
+@@ -330,13 +359,18 @@ fn gatesWith(k: *const Kernels, tiled: bool, s: cuda.Stream, a: GateArgs, n: usi
+     const rows: u32 = @intCast(a.rows);
+     const rank: u32 = @intCast(a.rank);
+     const use_v2 = tiled and !prefill and k.decode_v2 and rows <= decode_v2_max_rows;
+-    if (use_v2 and @as(u32, @intCast(2 * a.h_dim)) % 256 == 0) {
++    const use_down_r16 = tiled and !prefill and k.down_v2 and rows <= decode_v2_max_rows;
++    const use_lin_r16 = tiled and !prefill and k.lin_v2 and rows <= decode_v2_max_rows;
++    if ((use_down_r16 or use_v2) and @as(u32, @intCast(2 * a.h_dim)) % 256 == 0) {
+         // SM120 decode path: gate_prep computes each row norm once into ys, then 1 warp per rank saturates all SMs.
+         var pa: cuda.Args = .{};
+         pa.add(a);
+         pa.add(a.ys);
+         try cuda.launch.launch(k.gate_prep, .{ .grid = grid, .block = .{ .x = threads } }, s, &pa);
+-        if (rows <= decode_v2_r1_max_rows) {
++        if (use_down_r16) {
++            const dg: cuda.Dim3 = .{ .x = std.math.divCeil(u32, rows, decode_v2_r16_tile) catch unreachable, .y = rank, .z = grid.y };
++            try cuda.launch.launch(k.gate_down_v2_r16, .{ .grid = dg, .block = .{ .x = 32 } }, s, &pa);
++        } else if (rows <= decode_v2_r1_max_rows) {
+             const dg: cuda.Dim3 = .{ .x = rows, .y = rank, .z = grid.y };
+             try cuda.launch.launch(k.gate_down_v2_r1, .{ .grid = dg, .block = .{ .x = 32 } }, s, &pa);
+         } else {
+@@ -357,8 +391,11 @@ fn gatesWith(k: *const Kernels, tiled: bool, s: cuda.Stream, a: GateArgs, n: usi
+         const down: cuda.Dim3 = .{ .x = grid.x, .y = grid.y, .z = @intCast(std.math.divCeil(i32, a.rank, threads / 32) catch unreachable) };
+         try cuda.launch.launch(k.gate_down, .{ .grid = down, .block = .{ .x = threads }, .shared = 2 * h * 4 }, s, &args);
+     }
+-    if (use_v2 and rank == 64 and h % lin32_threads == 0) {
+-        if (rows <= decode_v2_r1_max_rows) {
++    if ((use_lin_r16 or use_v2) and rank == 64 and h % lin32_threads == 0) {
++        if (use_lin_r16) {
++            const lin: cuda.Dim3 = .{ .x = std.math.divCeil(u32, rows, decode_v2_r16_tile) catch unreachable, .y = grid.y, .z = h / lin32_threads };
++            try cuda.launch.launch(k.gate_lin_32_r16, .{ .grid = lin, .block = .{ .x = lin32_threads } }, s, &args);
++        } else if (rows <= decode_v2_r1_max_rows) {
+             const lin: cuda.Dim3 = .{ .x = rows, .y = grid.y, .z = h / lin32_threads };
+             try cuda.launch.launch(k.gate_lin_32_r1, .{ .grid = lin, .block = .{ .x = lin32_threads } }, s, &args);
+         } else {
+@@ -407,4 +444,10 @@ test "loop: decode v2 defaults OFF and honors TF_INKLING2_LOOP_V2" {
+     try std.testing.expect(!decodeV2For("0", 170));
+     try std.testing.expect(decodeV2For("1", 48));
+     try std.testing.expect(decodeV2For("1", 170));
++    try std.testing.expect(!loopDownV2For(null));
++    try std.testing.expect(!loopDownV2For("0"));
++    try std.testing.expect(loopDownV2For("1"));
++    try std.testing.expect(!loopLinV2For(null));
++    try std.testing.expect(!loopLinV2For("0"));
++    try std.testing.expect(loopLinV2For("1"));
+ }
+diff --git a/zig/src/families/inkling2/ops.zig b/zig/src/families/inkling2/ops.zig
+index c6df3fc..5e4ff02 100644
+--- a/zig/src/families/inkling2/ops.zig
++++ b/zig/src/families/inkling2/ops.zig
+@@ -256,11 +256,12 @@ pub fn mix(k: *const Kernels, s: cuda.Stream, m: MixArgs) !void {
+     try go(if (narrow) k.mix else k.mix_rows, s, .{ .x = @intCast(m.rows) }, 512, &a); // equal bits either way
+ }
+ 
+-/// TF_INKLING2_MOE_GLUE_V2=0 disables SM120 MoE decode glue fusions (multi-row router dot, fused topk+plan, combine_v2).
+-/// Default ON on SM120+ (sms >= 96), decoupled from TF_INKLING2_MOE_V2.
++/// TF_INKLING2_MOE_GLUE_V2=1: opt-in MoE decode router glue fusions (rowdot_rows, topk_plan).
++/// Default OFF on all GPUs (rowdot_rows spills dynamic s[16] to local mem and topk_plan serializes on 1 CTA).
+ pub fn moeGlueV2For(value: ?[]const u8, sms: u32) bool {
++    _ = sms;
+     if (value) |v| return v.len > 0 and v[0] != '0';
+-    return sms >= 96;
++    return false;
+ }
+ 
+ pub fn moeGlueV2On(sms: u32) bool {
+@@ -741,11 +742,12 @@ test "ops: SM120 conv v2 and qkv v2 auto-enable on sms >= 96 and honor env overr
+     try std.testing.expect(qkvV2For("1", 48));
+ }
+ 
+-test "ops: moeGlueV2For auto-enables on sms >= 96 and honors TF_INKLING2_MOE_GLUE_V2" {
++test "ops: moeGlueV2For defaults OFF and honors TF_INKLING2_MOE_GLUE_V2" {
+     try std.testing.expect(!moeGlueV2For(null, 48));
+-    try std.testing.expect(moeGlueV2For(null, 96));
+-    try std.testing.expect(moeGlueV2For(null, 170));
+-    try std.testing.expect(moeGlueV2For(null, 188));
++    try std.testing.expect(!moeGlueV2For(null, 96));
++    try std.testing.expect(!moeGlueV2For(null, 170));
++    try std.testing.expect(!moeGlueV2For(null, 188));
+     try std.testing.expect(!moeGlueV2For("0", 170));
+     try std.testing.expect(moeGlueV2For("1", 48));
++    try std.testing.expect(moeGlueV2For("1", 170));
+ }
+-- 
+2.53.0
+
