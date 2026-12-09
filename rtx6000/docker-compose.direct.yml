@@ -1,0 +1,12 @@
+# Optional override: run Direct TensorFold v6p (auto) engine ONLY, without starting unified_proxy.
+#
+# Usage:
+#   docker compose -f docker-compose.yml -f docker-compose.direct.yml up -d tensorfold
+#
+# Endpoint (localhost only):
+#   http://127.0.0.1:8889/v1
+
+services:
+  tensorfold:
+    ports:
+      - "127.0.0.1:${ENGINE_PORT:-8889}:8889"

@@ -1,14 +1,15 @@
 # Self-contained 1-command Docker recipe for 1x NVIDIA RTX PRO 6000 Blackwell (96 GB VRAM)
-# Single-weight default: Inkling-2-Mini-Derisked + TensorFold v6p (native reasoning_effort=auto)
+# Production default: TensorFold v6p (native reasoning_effort=auto) + Unified Proxy v6.2
+# Single-weight default: Inkling-2-Mini-Derisked
 #
-# Quick start:
+# Quick start (Proxy Mode — default):
 #   cp .env.example .env            # edit MODEL_DIR, DRAFTER_DIR, TENSORFOLD_API_KEY
 #   docker compose up -d
+#   # Endpoint (localhost only): http://127.0.0.1:8888/v1 (model: Inkling-2-Mini-Derisked)
 #
-# Endpoints (bound to localhost only by default):
-#   Engine (Direct v6p auto): http://127.0.0.1:8889/v1  (lowest latency, zero proxy hop)
-#   Proxy  (Unified v6.2):    http://127.0.0.1:8888/v1  (optional 4-tier routing, Quorum-2, Loop-Guard, Compaction;
-#                                                        pass "<SERVED_NAME>-direct" anytime to bypass consensus)
+# Optional Direct Mode (engine only, no proxy container):
+#   docker compose -f docker-compose.yml -f docker-compose.direct.yml up -d tensorfold
+#   # Endpoint (localhost only): http://127.0.0.1:8889/v1
 
 services:
   tensorfold:
@@ -16,8 +17,8 @@ services:
     container_name: inkling2-6000-engine
     restart: unless-stopped
     ipc: host
-    ports:
-      - "127.0.0.1:${ENGINE_PORT:-8889}:8889"
+    expose:
+      - "8889"
     volumes:
       - "${MODEL_DIR:?Set MODEL_DIR in .env}:/models/ink:ro"
       - "${DRAFTER_DIR:?Set DRAFTER_DIR in .env}:/models/draft:ro"

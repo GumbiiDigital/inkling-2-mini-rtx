@@ -2,7 +2,7 @@
 
 **Turn a single NVIDIA RTX 5090 (32 GB) or RTX PRO 6000 Blackwell (96 GB) into a fast, crash-free local coding powerhouse running Inkling-2-Mini at full 262K context.**
 
-`inkling-2-mini-rtx` is a complete open-source inference recipe combining custom **TensorFold `v6p`** CUDA/Zig engine patches (`0054`–`0080`, excluding rejected `0064`) with native **`--reasoning-effort auto`** (`0079`), SM120 Blackwell kernel speedups, persistent NVMe KV caching, and an optional stdlib-only **`unified_proxy_v6.py` (`v6.2`)** layer (plus lightweight fallback `verify_proxy_v34.py`) for **single-weight `Inkling-2-Mini-Derisked`** (`17.6B` total / `5.4B` active NVFP4 looped MoE, 262,144-token context, DFlash2 + Suffix-Lookup hybrid speculative decoding).
+`inkling-2-mini-rtx` is a complete open-source inference recipe combining custom **TensorFold `v6p`** CUDA/Zig engine patches (`0054`–`0080`, excluding rejected `0064`), native **`--reasoning-effort auto`** (`0079`), SM120 Blackwell kernel speedups, persistent NVMe KV caching, and the stdlib-only **`unified_proxy_v6.py` (`v6.2`)** production proxy layer (plus optional Direct-mode override & lightweight fallback `verify_proxy_v34.py`) for **single-weight `Inkling-2-Mini-Derisked`** (`17.6B` total / `5.4B` active NVFP4 looped MoE, 262,144-token context, DFlash2 + Suffix-Lookup hybrid speculative decoding).
 
 > **Built On / Credits:** Standing on the shoulders of open-source giants —
 > **[Ash](https://github.com/ashhart)** ([@ashxhart](https://x.com/ashxhart)) — original creator & author of [**TensorFold**](https://github.com/ashhart/TensorFold) ·
@@ -65,9 +65,9 @@ Builds `tensorfold-inkling2:shared-kv-v6p` by compiling TensorFold with MiaAI-La
 ./scripts/build_v6p.sh --cpu x86_64_v3 --export-tarball
 ```
 
-### Step 2A — Launch on RTX 5090 (32 GB)
+### Step 2A — Launch on RTX 5090 (32 GB) — Proxy Mode (Default)
 
-Starts **Direct `v6p` (`auto`)** at `http://127.0.0.1:8899/v1` and optional **Unified Proxy `v6.2`** at `http://127.0.0.1:8897/v1`:
+Starts **`TensorFold v6p` (`auto`)** internally behind **Unified Proxy `v6.2`**, exposing a single production endpoint at `http://127.0.0.1:8897/v1`:
 
 ```bash
 cd rtx5090
@@ -77,9 +77,9 @@ docker compose up -d
 docker compose logs -f
 ```
 
-### Step 2B — Launch on RTX PRO 6000 (96 GB)
+### Step 2B — Launch on RTX PRO 6000 (96 GB) — Proxy Mode (Default)
 
-Starts **Direct `v6p` (`auto`)** at `http://127.0.0.1:8889/v1` and optional **Unified Proxy `v6.2`** at `http://127.0.0.1:8888/v1`:
+Starts **`TensorFold v6p` (`auto`)** internally behind **Unified Proxy `v6.2`**, exposing a single production endpoint at `http://127.0.0.1:8888/v1`:
 
 ```bash
 cd rtx6000
@@ -88,6 +88,17 @@ cp .env.example .env
 docker compose up -d
 docker compose logs -f
 ```
+
+### Optional — Direct Mode (Engine Only, Zero Proxy)
+
+If you want lowest latency with zero proxy container (pure `v6p` `auto` engine only), start `tensorfold` using the provided `docker-compose.direct.yml` override instead of default `docker compose up -d`:
+
+```bash
+# Inside rtx5090/ (exposes http://127.0.0.1:8899/v1 only) or rtx6000/ (exposes http://127.0.0.1:8889/v1 only):
+docker compose -f docker-compose.yml -f docker-compose.direct.yml up -d tensorfold
+```
+
+*(Tip: if you are already running default Proxy Mode, you can also bypass proxy consensus per request without restarting by passing `"model": "Inkling-2-Mini-Derisked-direct"`.)*
 
 > **Configuration Details:** See [`RECOMMENDED_ENV.md`](RECOMMENDED_ENV.md) for bare-metal `.env` blocks, exact SM120 cost curves, RTX 5090 vs. RTX PRO 6000 differences, and flags that must remain disabled/unset.
 
@@ -102,7 +113,7 @@ python3 -B -I proxy/test_unified_proxy_v6.py
 python3 -B -I proxy/test_verify_proxy_v34.py
 python3 -B -I proxy/test_proxies.py
 
-# 3. Live 6-gate E2E verifier against your running stack (5090: :8897 or :8899, 6000: :8888 or :8889)
+# 3. Live 6-gate E2E verifier against your running Proxy Mode stack (5090: :8897, 6000: :8888)
 TENSORFOLD_API_KEY="$TENSORFOLD_API_KEY" \
   BASE_URL="http://127.0.0.1:8897" \
   MODEL="Inkling-2-Mini-Derisked" \
@@ -111,16 +122,14 @@ TENSORFOLD_API_KEY="$TENSORFOLD_API_KEY" \
 
 ### Step 4 — Connect Any OpenAI-Compatible Client
 
-Point **Claude Code**, **Pi**, **Codex**, **mini-swe-agent**, **OpenHands**, or `curl` at either:
-- **Direct `v6p` (`auto`)** (`http://127.0.0.1:8899/v1` on 5090 / `http://127.0.0.1:8889/v1` on 6000 — or `<model>-direct` through the proxy) for **lowest latency, zero proxy hop, and native `0079` elastic thinking**, OR
-- **Unified Proxy `v6.2`** (`http://127.0.0.1:8897/v1` on 5090 / `http://127.0.0.1:8888/v1` on 6000) for **autonomous multi-hour agents, closed-book `run_python` verification, and `>262K` compaction**.
+Point **Claude Code**, **Pi**, **Codex**, **mini-swe-agent**, **OpenHands**, or `curl` at your Proxy Mode endpoint (`http://127.0.0.1:8897/v1` on RTX 5090 or `http://127.0.0.1:8888/v1` on RTX PRO 6000) with model `Inkling-2-Mini-Derisked`:
 
 ```bash
 curl -s http://127.0.0.1:8897/v1/chat/completions \
   -H "Authorization: Bearer $TENSORFOLD_API_KEY" \
   -H "Content-Type: application/json" \
   -d '{
-    "model": "Inkling-2-Mini-Derisked-direct",
+    "model": "Inkling-2-Mini-Derisked",
     "reasoning_effort": "auto",
     "messages": [{"role": "user", "content": "Write a concise Python LRU cache with TTL support."}],
     "temperature": 1.0,
@@ -136,17 +145,19 @@ curl -s http://127.0.0.1:8897/v1/chat/completions \
 ```text
 OpenAI Clients (Claude Code / Pi / Codex / mini-swe-agent / OpenHands / curl)
    │
-   ├── Direct v6p (auto)  ──► TensorFold v6p (:8899 on 5090 / :8889 on 6000)
-   │     • Single-weight Inkling-2-Mini-Derisked + DFlash2 + Suffix-Lookup Hybrid Spec (0062+0072)
-   │     • Native reasoning_effort="auto" (0079, 99.97% KV invariance) + Soft Landing (0070+0078)
-   │     • SM120 SLIDING_V2 / CONV_V2 / QKV_V2 / COMBINE_V2 + Self-Healing Graph Cache (0075)
-   │     • Persistent NVMe KV Cache (0063+0072b, 4.9 GB/s) + BF16 Full-Attn KV (0058)
+   ▼  Default Proxy Mode (:8897 on 5090 / :8888 on 6000)
+proxy/unified_proxy_v6.py (v6.2)
+   │  • KV-prefix-safe 4-tier routing (adaptive_min_budget), ALLOW_ARBITER=0 (0.00s tie-break)
+   │  • Quorum-2 Semantic Bash Consensus + Active Poll-Loop Breaker
+   │  • Watermark-Quantized >92% Context Compaction + Real-Time SSE Loop-Guard
+   │  • Diff-Aware Pre-Submit Audit (max 2 intercepts)
    │
-   └── Optional Proxy     ──► proxy/unified_proxy_v6.py (v6.2, :8897 on 5090 / :8888 on 6000)
-         • KV-prefix-safe 4-tier routing (adaptive_min_budget), ALLOW_ARBITER=0 (0.00s tie-break)
-         • Quorum-2 Semantic Bash Consensus + Active Poll-Loop Breaker
-         • Watermark-Quantized >92% Context Compaction + Real-Time SSE Loop-Guard
-         • Diff-Aware Pre-Submit Audit (max 2 intercepts) + "<model>-direct" 1-pass bypass
+   ▼  Internal Docker Network (or Direct Mode via docker-compose.direct.yml on :8899 / :8889)
+TensorFold v6p Engine
+      • Single-weight Inkling-2-Mini-Derisked + DFlash2 + Suffix-Lookup Hybrid Spec (0062+0072)
+      • Native reasoning_effort="auto" (0079, 99.97% KV invariance) + Soft Landing (0070+0078)
+      • SM120 SLIDING_V2 / CONV_V2 / QKV_V2 / COMBINE_V2 + Self-Healing Graph Cache (0075)
+      • Persistent NVMe KV Cache (0063+0072b, 4.9 GB/s) + BF16 Full-Attn KV (0058)
 ```
 
 See [`patches/PATCH_ORDER.txt`](patches/PATCH_ORDER.txt) for the full ordered patch table (`0062`–`0080`), [`BENCHMARKS.md`](BENCHMARKS.md) for all verified numbers and rejected experiments, and [`CHANGELOG.md`](CHANGELOG.md) for release history.
@@ -170,10 +181,12 @@ inkling-2-mini-rtx/
 ├── RECOMMENDED_ENV.md           # Copy-pasteable single-weight Derisked .env configs (5090 & 6000)
 ├── CHANGELOG.md                 # Release history (v6g -> v6h -> v6p + unified_proxy_v6.2)
 ├── rtx5090/
-│   ├── docker-compose.yml       # Turnkey 1x RTX 5090 (32 GB) v6p + Unified Proxy v6.2 (:8897 / :8899)
+│   ├── docker-compose.yml       # Default 1x RTX 5090 (32 GB) Proxy Mode (:8897 only; engine internal)
+│   ├── docker-compose.direct.yml # Optional Direct Mode override (:8899 engine only, no proxy)
 │   └── .env.example             # Ready-to-copy single-weight Derisked env template
 ├── rtx6000/
-│   ├── docker-compose.yml       # Turnkey 1x RTX PRO 6000 (96 GB) v6p + Unified Proxy v6.2 (:8888 / :8889)
+│   ├── docker-compose.yml       # Default 1x RTX PRO 6000 (96 GB) Proxy Mode (:8888 only; engine internal)
+│   ├── docker-compose.direct.yml # Optional Direct Mode override (:8889 engine only, no proxy)
 │   └── .env.example             # Ready-to-copy single-weight Derisked env template
 ├── scripts/
 │   ├── build_v6p.sh             # Reproducible TensorFold v6p image builder (0001..0050 + 0054..0080)
