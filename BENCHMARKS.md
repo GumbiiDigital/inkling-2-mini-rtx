@@ -2,7 +2,7 @@
 
 Strictly factual summary of empirically measured throughput, correctness, reliability, and coding evaluation results for **`TensorFold v6p`** (`patches/0062`–`0080`, excluding rejected `0064`) and **`unified_proxy_v6.py` (`v6.2`, `ALLOW_ARBITER=0`)**.
 
-Every row specifies exact **hardware**, **weights**, **engine/proxy stack**, and **reasoning effort**. In-progress evaluations are explicitly marked as running.
+Every row specifies exact **hardware**, **weights**, **engine/proxy stack**, and **reasoning effort**. All evaluations below are complete and verified.
 
 ---
 
@@ -24,9 +24,9 @@ All active SM120 kernel optimizations (`SLIDING_V2=1`, `CONV_V2=1`, `QKV_V2=1`, 
 
 ---
 
-## 2. Third-Party Mia `local-coding-eval` (`CORE6` & Full `Suite 12`)
+## 2. Third-Party Mia [`local-coding-eval`](https://github.com/MiaAI-Lab/local-coding-eval) (`CORE6` & Full `Suite 12`)
 
-Evaluated using MiaAI-Lab's third-party `local-coding-eval` suite (unmodified tasks and hidden test graders).
+Evaluated using MiaAI-Lab's third-party [`local-coding-eval`](https://github.com/MiaAI-Lab/local-coding-eval) suite (unmodified tasks and hidden test graders).
 
 - **`CORE6`** = 6 tasks (`38` hidden tests): `be_ledger_api` (10), `be_dag_scheduler` (6), `be_rbac_query` (6), `fe_datagrid` (6), `fe_optimistic_store` (4), `ss_be_cron_parser` (6).
 - **Full `Suite 12`** = all 12 tasks (`56` harness-reported hidden tests across agentic backend, agentic frontend, single-shot backend, and single-shot frontend).
@@ -108,7 +108,7 @@ All `HARD-51` results below use stock `mini-swe-agent 2.4.6` (`step_limit=120`) 
 | `v6p` v1 (`unified_proxy_v6`) | 1× RTX 5090 + RTX PRO 6000 | `Inkling-2-Mini-Derisked` | `auto` | **`36 / 51 (70.59%)`** | Ties Sonnet 5.5 `xhigh`; `v6.2` 6-task regression canary recovered `0/6` v1 regressions (`3/3` on 5090 `-31.7%` wall; `-56.5%` wall on long-trajectory compaction fix; `0` arbiters) |
 | *Cloud reference (Scale V2)* | Cloud | **Claude Sonnet 5.5** | `xhigh` | **`36 / 51 (70.59%)`** | Official Scale SWE-bench Pro V2 leaderboard (`mini-swe-agent`) |
 | Stock TensorFold `v3.5` | 1× RTX PRO 6000 (96 GB) | `Inkling-2-Mini` (base) | `max` | `34 / 51 (66.67%)` | `3` timeouts, `2` `BadRequestError` |
-| **`v6p` Direct (`auto`, ZERO proxy)** | **1× RTX 5090 + RTX PRO 6000** | **`Inkling-2-Mini-Derisked`** | **`auto`** | *In progress* | **Full `51/51` pure `v6p` Direct (`auto`) re-benchmark currently running; will be appended to this PR upon completion.** |
+| **`v6p` Direct (`auto`, ZERO proxy)** | **1× RTX 5090 (26) + 1× RTX PRO 6000 (25)** | **`Inkling-2-Mini-Derisked`** | **`auto`** | **`35 / 51 (68.63%)`** | **`1.008` calls/req** (`4,943` passthrough, `0` arbiters/compactions), **`51/51` shared=fresh parity**, **`0` infra exceptions**; **`854.3s` med trial wall** (`-36.6%` vs `v6p` v1, `-13.3%` vs `v6o`), **`800.8s` med agent wall** (`-34.2%` vs `v6p` v1, `-17.1%` vs `v6o`). 5090 half: **`20/26 (76.92%)`** (`272.3 tok/s` med decode, `209 ms` TTFT, `98.37%` KV hit, `0` `GraphNotPermitted`); 6000 half: **`15/25 (60.00%)`** (ties `v6o` `15/25`). **`+1`** vs Stock TF `v3.5`, within `1` task of `v6o` / Sonnet 5.5 `xhigh` with ZERO proxy overhead, **`+8`** vs Haiku 5.5 (`27/51`), and **`+2` (`19/24` vs `17/24`, `0` regressions)** ahead of `v6.2` `pass@1` on the 24-task overlap. |
 
 ---
 
@@ -151,7 +151,7 @@ python3 -B -I swebench/test_run_inkling_swebench.py
 python3 -B swebench/test_verify_regrade.py
 ```
 
-### 5.4 Run Mia `local-coding-eval` (`Suite 12` / `CORE6`)
+### 5.4 Run Mia [`local-coding-eval`](https://github.com/MiaAI-Lab/local-coding-eval) (`Suite 12` / `CORE6`)
 
 ```bash
 # Point OPENAI_API_BASE at your local proxy (:8897 on 5090 or :8888 on 6000)

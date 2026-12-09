@@ -21,14 +21,16 @@
   - **`446 tok/s` mean / `630 tok/s` peak** on codebase edits with Hybrid Suffix-Lookup + DFlash2 (`+40.7%` on 5090; `394 / 554 tok/s` `+36.7%` on 6000).
   - **`10.89×` faster 160K cold KV restore** from persistent NVMe cache (`1.086s` TTFT / `4.9 GB/s` vs `11.82s` cold prefill, `100%` SHA-256 bit-exact).
   - **`99.97%` live `auto ↔ max` KV prefix invariance** (`0079`), **`0` `GraphNotPermitted`** crashes (`0075`), and **`2,875 / 2,875`** passing Zig unit tests (`0080`).
-- **Third-Party Mia `local-coding-eval` (`CORE6` & Full `Suite 12`):**
+- **Third-Party Mia [`local-coding-eval`](https://github.com/MiaAI-Lab/local-coding-eval) (`CORE6` & Full `Suite 12`):**
   - **RTX PRO 6000 `v6p` Direct (`auto`, ZERO proxy):** **`5/6` (`37/38 = 97.4%`, `37/37` unambiguous — tying Claude Sonnet 5.5 `high`) in `16.4m`** (`5.44×` faster than Mia `v6h` `medium` `89.5m`, `11.89×` faster than `v6h` `xhigh` `195.4m`, `2.07×` faster than Mia stock `medium` `34.1m`).
   - **RTX PRO 6000 `v6p + unified_proxy_v6.2` (`auto`):** **`5/6` (`37/38 = 97.4%`) in `22.4m`** (`4.00×` faster than `v6h` `medium`); Full Suite 12 **`10/12` (`54/56 = 96.4%`) in `48.8m`** (`91.6%` KV hit).
   - **RTX 5090 `v6p` Direct (`auto`, ZERO proxy):** `CORE6` **`30/38 (78.9%)` in `12.1m`** (`7.39×` faster than `v6h` `medium`; `100%` `22/22` Agentic Backend in `8.5m`); Full Suite 12 **`8/12` (`47/56 = 83.9%`) in `21.4m`**.
   - **RTX 5090 `v6p + unified_proxy_v6.2` (`auto`):** `CORE6` **`4/6` (`36/38 = 94.7%`) in `17.2m`** (`5.21×` faster than `v6h` `medium`, `1.33` calls/req, `0/76` truncations, `0` arbiters).
 - **General-72 (`eval_general_48` + unseen `eval_unseen_24`, RTX 5090 `auto`):** **`69/72 (95.8%)`** with `unified_proxy_v6` (including **`23/24 = 95.8%`** brand-new unseen); `56/72 (77.8%)` Direct in `13.9m`.
 - **Zero-Leakage SWE-bench Pro V2 `Disjoint-Val24` (`0%` HARD-51 overlap, 11/11 repos, fresh-sandbox):** **`21/24 (87.5%)`** (`10/12` RTX 5090 + `11/12` RTX PRO 6000, `0` exceptions).
-- **SWE-bench Pro V2 `HARD-51` (Fresh-Sandbox `PatchReplayAgent`):** Verified **`37/51 (72.55%)`** (`v6g`), **`36/51 (70.59%)`** (`v6o`, `+36–41%` live decode, `0` crashes), and **`36/51 (70.59%)`** (`v6p` v1), matching or beating Scale V2 **Claude Sonnet 5.5 `xhigh` (`36/51`)** and beating stock TF `v3.5` (`34/51`). *(Full `51/51` pure `v6p` Direct `auto` re-benchmark currently running; will be appended upon completion.)*
+- **SWE-bench Pro V2 `HARD-51` (Fresh-Sandbox `PatchReplayAgent`):**
+  - **Pure `v6p` Direct (`auto`, ZERO proxy, `1.008` calls/req):** **`35/51 (68.63%)`** (`20/26 = 76.92%` RTX 5090 at `272.3 tok/s` med decode / `209 ms` TTFT / `98.37%` KV hit + `15/25 = 60.00%` RTX PRO 6000; `51/51` shared=fresh parity, `0` exceptions, `0` `GraphNotPermitted`; **`854.3s` med trial wall = `-36.6%` faster vs `v6p` v1 & `-13.3%` faster vs `v6o`**) — beats Stock TF `v3.5` (`34/51`), within `1` task of Scale V2 **Claude Sonnet 5.5 `xhigh` (`36/51`)** with ZERO proxy overhead, **`+8`** ahead of Haiku 5.5 (`27/51`), and **`+2` (`19/24` vs `17/24`)** ahead of `v6.2` `pass@1` on the 24-task overlap.
+  - **Prior verified baselines:** **`37/51 (72.55%)`** (`v6g`), **`36/51 (70.59%)`** (`v6o`, `+36–41%` live decode, `0` crashes), and **`36/51 (70.59%)`** (`v6p` v1).
 
 ---
 
