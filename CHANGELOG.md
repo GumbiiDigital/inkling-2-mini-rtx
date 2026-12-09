@@ -2,7 +2,7 @@
 
 All notable changes to `inkling-2-mini-rtx` are documented in this file.
 
-## [v6p + Unified Proxy v6.2] — Internal Testing PR
+## [v6p + Unified Proxy v6.2] — 2026-12-09
 
 ### Added
 - **18 ordered TensorFold `v6p` engine patches** (`patches/0062`–`0080`, excluding rejected `0064`), with [`patches/PATCH_ORDER.txt`](patches/PATCH_ORDER.txt) and [`patches/SHA256SUMS.txt`](patches/SHA256SUMS.txt):

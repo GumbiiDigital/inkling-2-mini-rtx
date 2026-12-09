@@ -110,6 +110,10 @@ All `HARD-51` results below use stock `mini-swe-agent 2.4.6` (`step_limit=120`) 
 | Stock TensorFold `v3.5` | 1× RTX PRO 6000 (96 GB) | `Inkling-2-Mini` (base) | `max` | `34 / 51 (66.67%)` | `3` timeouts, `2` `BadRequestError` |
 | **`v6p` Direct (`auto`, ZERO proxy)** | **1× RTX 5090 (26) + 1× RTX PRO 6000 (25)** | **`Inkling-2-Mini-Derisked`** | **`auto`** | **`35 / 51 (68.63%)`** | **`1.008` calls/req** (`4,943` passthrough, `0` arbiters/compactions), **`51/51` shared=fresh parity**, **`0` infra exceptions**; **`854.3s` med trial wall** (`-36.6%` vs `v6p` v1, `-13.3%` vs `v6o`), **`800.8s` med agent wall** (`-34.2%` vs `v6p` v1, `-17.1%` vs `v6o`). 5090 half: **`20/26 (76.92%)`** (`272.3 tok/s` med decode, `209 ms` TTFT, `98.37%` KV hit, `0` `GraphNotPermitted`); 6000 half: **`15/25 (60.00%)`** (ties `v6o` `15/25`). **`+1`** vs Stock TF `v3.5`, within `1` task of `v6o` / Sonnet 5.5 `xhigh` with ZERO proxy overhead, **`+8`** vs Haiku 5.5 (`27/51`), and **`+2` (`19/24` vs `17/24`, `0` regressions)** ahead of `v6.2` `pass@1` on the 24-task overlap. |
 
+> **Split & variance note:**
+> - **Why `20/26 (76.92%)` vs `15/25 (60.00%)`:** The 26/25 split was balanced by repository count rather than prior difficulty, giving the 6000 half `2×` as many historically `0/3` always-fail tasks (`6` vs `3`) and `5` fewer `3/3` always-pass tasks (`12` vs `17`). When the RTX 5090 ran all 51 tasks alone (`v6o`), it scored **`21/26 (80.8%)`** vs **`15/25 (60.0%)`** on those exact same two halves (prior 3-run average: `76.9%` vs `65.3%`; two-sided Fisher's exact `p = 0.237`).
+> - **Why `37 → 36 → 35` across the 4 runs is statistically flat:** Across `v6g` (`37/51`), `v6o` (`36/51`), `v6p` v1 (`36/51`), and `v6p` Direct (`35/51`), `27/51` always pass, `8/51` always fail, and `16/51` flip stochastically at `T=1.0` (`43/51 = 84.3%` union; McNemar `p = 1.00` for `v6o`/`v6p` v1 vs `v6g`, `p = 0.727` for Direct vs `v6g`). Zero-proxy Direct trades ~1 `LimitsExceeded` edge task for `-36.6%` median trial wall time (`854s` vs `1,348s`).
+
 ---
 
 ## 5. Exact Reproduction Commands
