@@ -1,0 +1,353 @@
+From 6796500fa3fbd9e90662dc729f942af78edd1390 Mon Sep 17 00:00:00 2001
+From: Antigravity W3-B <w3b@local>
+Date: Mon, 7 Dec 2026 04:07:50 +0000
+Subject: [PATCH] v6l: fix Inkling-2-Mini GraphNotPermitted round crashes with
+ bounded wide-graph LRU, evict-before-capture, and eager fallback (0075)
+
+---
+ zig/src/families/inkling2/mini_dflash.zig |  39 +++--
+ zig/src/families/inkling2/mini_model.zig  | 197 +++++++++++++++++++---
+ 2 files changed, 197 insertions(+), 39 deletions(-)
+
+diff --git a/zig/src/families/inkling2/mini_dflash.zig b/zig/src/families/inkling2/mini_dflash.zig
+index 7097e1a..0f4b69f 100644
+--- a/zig/src/families/inkling2/mini_dflash.zig
++++ b/zig/src/families/inkling2/mini_dflash.zig
+@@ -480,6 +480,8 @@ pub const Drafter = struct {
+     cat_ring: u64 = 0, // u64 [max_rows]
+     part: u64 = 0,
+     hold_graphs: [max_batch + 1][2]?cuda.graph.Exec = @splat(@splat(null)),
++    hold_graph_failed: [max_batch + 1][2]bool = @splat(@splat(false)),
++    hold_graph_warned: bool = false,
+     synced: bool = false,
+     buffers: std.ArrayList(DeviceBuffer) = .empty,
+     weight_bytes: usize = 0,
+@@ -865,7 +867,7 @@ pub const Drafter = struct {
+         x.pi = try x.alloc(M * chunks * top * 4);
+         x.cand = try x.alloc(M * 2 * top * 4);
+         x.g = try x.alloc(M * rank * 4);
+-        const scratch_chunks: usize = if ((attnChunksEnv() orelse 0) == 32) 32 else attn_chunks;
++        const scratch_chunks: usize = attnChunksFor(attnChunksEnvRaw(), x.tk.attn.sms, 1);
+         x.pm = try x.alloc(M * q_heads * scratch_chunks * 4);
+         x.pl = try x.alloc(M * q_heads * scratch_chunks * 4);
+         x.pacc = try x.alloc(M * q_heads * scratch_chunks * head_dim * 4);
+@@ -1485,8 +1487,9 @@ pub const Drafter = struct {
+         if (keyed) try cuda.copy_source.enqueue(x.d, x.keys, std.mem.sliceAsBytes(keys[0..gpu_s]), x.s);
+         x.synced = false;
+         const prof_on = op_prof.on();
+-        if (draftGraphsOn() and gpu_s <= max_batch) {
+-            const g = &x.hold_graphs[gpu_s][@intFromBool(keyed)];
++        const key_idx: usize = @intFromBool(keyed);
++        if (draftGraphsOn() and gpu_s <= max_batch and !x.hold_graph_failed[gpu_s][key_idx]) {
++            const g = &x.hold_graphs[gpu_s][key_idx];
+             if (g.* == null) {
+                 try x.s.synchronize();
+                 try cuda.graph.beginCapture(x.s, .thread_local);
+@@ -1499,11 +1502,26 @@ pub const Drafter = struct {
+                 };
+                 var cg = try cuda.graph.endCapture(x.s);
+                 defer cg.deinit();
+-                g.* = try cg.instantiate();
++                if (cg.instantiate()) |exec| {
++                    g.* = exec;
++                } else |err| {
++                    if (err != error.GraphNotPermitted and err != error.OutOfDeviceMemory) return err;
++                    x.hold_graph_failed[gpu_s][key_idx] = true;
++                    if (!x.hold_graph_warned) {
++                        x.hold_graph_warned = true;
++                        std.log.warn("Inkling 2 Mini DFlash2: CUDA graph instantiation refused ({s}, batch={d}, keyed={}); running eager", .{ @errorName(err), gpu_s, keyed });
++                    }
++                }
++            }
++            if (g.*) |exec| {
++                if (prof_on) try x.prof_hold.start(x.d, x.s);
++                try exec.launchOn(x.s);
++                if (prof_on) try x.prof_hold.stop(x.s, gpu_s, M);
++            } else {
++                if (prof_on) try x.prof_hold.start(x.d, x.s);
++                try x.pass(gpu_s, keyed);
++                if (prof_on) try x.prof_hold.stop(x.s, gpu_s, M);
+             }
+-            if (prof_on) try x.prof_hold.start(x.d, x.s);
+-            try g.*.?.launchOn(x.s);
+-            if (prof_on) try x.prof_hold.stop(x.s, gpu_s, M);
+         } else {
+             if (prof_on) try x.prof_hold.start(x.d, x.s);
+             try x.pass(gpu_s, keyed);
+@@ -1609,13 +1627,6 @@ fn attnChunksEnvRaw() ?[]const u8 {
+     return if (std.c.getenv("TF_INKLING2_DFLASH_CHUNKS")) |e| std.mem.span(e) else null;
+ }
+ 
+-fn attnChunksEnv() ?u32 {
+-    const raw = attnChunksEnvRaw() orelse return null;
+-    if (std.mem.eql(u8, raw, "32")) return 32;
+-    if (std.mem.eql(u8, raw, "16")) return 16;
+-    return null;
+-}
+-
+ /// TF_INKLING2_DFLASH_CHUNKS=16|32: override DFlash2 attention chunks. Default on SM120 (sms >= 96): 32 chunks when
+ /// S * kv_heads * 16 < sms (S=1: 128 -> 256 CTAs with zero extra VRAM), 16 chunks otherwise.
+ pub fn attnChunksFor(env_val: ?[]const u8, sms: u32, streams: usize) u32 {
+diff --git a/zig/src/families/inkling2/mini_model.zig b/zig/src/families/inkling2/mini_model.zig
+index b3622bb..8d61f0f 100644
+--- a/zig/src/families/inkling2/mini_model.zig
++++ b/zig/src/families/inkling2/mini_model.zig
+@@ -48,6 +48,24 @@ const WideGraph = struct {
+     last_used: u64 = 0,
+ };
+ const wide_graph_cap = 256;
++/// Default active cap for multi-row verify CUDA graphs (matches cuda/graph_cache.zig safe default of 48).
++/// Runtime override: TF_INKLING2_WIDE_GRAPH_CAP (clamped to [0, wide_graph_cap]).
++pub const default_wide_graph_cap: usize = 48;
++
++pub fn wideGraphCapFor(value: ?[]const u8) usize {
++    const raw = value orelse return default_wide_graph_cap;
++    const trimmed = std.mem.trim(u8, raw, " \t\r\n");
++    const parsed = std.fmt.parseInt(usize, trimmed, 10) catch return default_wide_graph_cap;
++    return @min(parsed, wide_graph_cap);
++}
++
++fn wideGraphCap() usize {
++    const S = struct {
++        var v: ?usize = null;
++    };
++    if (S.v == null) S.v = wideGraphCapFor(if (std.c.getenv("TF_INKLING2_WIDE_GRAPH_CAP")) |e| std.mem.span(e) else null);
++    return S.v.?;
++}
+ /// Decode rows a forward takes over every stream.
+ pub const round_rows = 64;
+ /// The widest window one stream verifies in a decode forward.
+@@ -286,6 +304,9 @@ pub const Model = struct {
+     wide_graph_hits: u64 = 0,
+     wide_graph_misses: u64 = 0,
+     wide_graph_evicts: u64 = 0,
++    wide_graph_cap_cur: ?usize = null,
++    graph_refusals: u64 = 0,
++    graph_capture_cooldown: u32 = 0,
+     graphed: bool = true,
+     /// TF_INKLING2_LAZY_HEAD=1: an FP8 proxy of the head with per-row error bounds; exact logits for the candidates.
+     lazy: ?ops.Lazy = null,
+@@ -883,6 +904,8 @@ pub const Model = struct {
+             e.exec.deinit();
+             wg.* = null;
+         };
++        m.wide_graph_cap_cur = null;
++        m.graph_capture_cooldown = 0;
+     }
+ 
+     fn scratch(m: *Model, k: *const Kernels) !void {
+@@ -1027,8 +1050,19 @@ pub const Model = struct {
+         }
+         if (!m.hist_on and r.streams == rows and r.n_tiles == rows) {
+             const g = if (m.lazyFor(heads)) &m.graphs_lazy[rows] else if (m.head16 != 0) &m.graphs16[rows] else &m.graphs[rows];
+-            if (g.* == null) g.* = try m.capture(k, s, &r);
+-            try g.*.?.launchOn(s);
++            if (g.* == null) {
++                if (m.graph_capture_cooldown > 0) {
++                    m.graph_capture_cooldown -= 1;
++                } else {
++                    g.* = try m.captureWithFallback(k, s, &r, rows, r.streams);
++                }
++            }
++            if (g.*) |exec| {
++                try exec.launchOn(s);
++                if (m.lazyFor(heads)) try m.lazyTrace(s, heads);
++                return;
++            }
++            try visit.run(m, k, s, &r, head0, heads);
+             if (m.lazyFor(heads)) try m.lazyTrace(s, heads);
+             return;
+         }
+@@ -1043,10 +1077,8 @@ pub const Model = struct {
+                 .head16 = m.head16 != 0 and !m.lazyFor(heads),
+             };
+             m.wide_graph_tick +%= 1;
+-            var free_idx: ?usize = null;
+-            var lru_idx: usize = 0;
+-            var lru_tick: u64 = std.math.maxInt(u64);
+-            for (&m.wide_graphs, 0..) |*wg, i| {
++            var held: usize = 0;
++            for (&m.wide_graphs) |*wg| {
+                 if (wg.*) |*e| {
+                     if (std.meta.eql(e.key, key)) {
+                         e.last_used = m.wide_graph_tick;
+@@ -1055,28 +1087,45 @@ pub const Model = struct {
+                         if (m.lazyFor(heads)) try m.lazyTrace(s, heads);
+                         return;
+                     }
+-                    if (e.last_used < lru_tick) {
+-                        lru_tick = e.last_used;
+-                        lru_idx = i;
+-                    }
+-                } else if (free_idx == null) {
+-                    free_idx = i;
++                    held += 1;
+                 }
+             }
+-            const exec = try m.capture(k, s, &r);
+-            const idx = free_idx orelse lru_idx;
+-            if (m.wide_graphs[idx]) |*old| {
+-                old.exec.deinit();
+-                m.wide_graph_evicts += 1;
+-            }
+-            m.wide_graph_misses += 1;
+-            m.wide_graphs[idx] = .{ .key = key, .exec = exec, .last_used = m.wide_graph_tick };
+-            if (std.c.getenv("TF_INKLING2_GRAPH_TRACE") != null and (m.wide_graph_misses % 16 == 0 or m.wide_graph_evicts > 0)) {
+-                std.log.info("Inkling wide graphs: hits={d} misses={d} evicts={d} (rows={d} streams={d} tiles={d} lazy={} head16={})", .{ m.wide_graph_hits, m.wide_graph_misses, m.wide_graph_evicts, key.rows, key.streams, key.n_tiles, key.lazy, key.head16 });
++            if (m.graph_capture_cooldown > 0) {
++                m.graph_capture_cooldown -= 1;
++            } else {
++                const cap = m.wideGraphLimit();
++                if (cap > 0) {
++                    // Evict before capturing so peak simultaneously instantiated CUgraphExecs never exceed `cap`.
++                    while (held >= cap) {
++                        if (!m.evictOldestWideGraph()) break;
++                        held -= 1;
++                    }
++                    if (try m.captureWithFallback(k, s, &r, rows, r.streams)) |exec| {
++                        var slot_idx: ?usize = null;
++                        for (&m.wide_graphs, 0..) |*wg, i| {
++                            if (wg.* == null) {
++                                slot_idx = i;
++                                break;
++                            }
++                        }
++                        const idx = slot_idx orelse blk: {
++                            _ = m.evictOldestWideGraph();
++                            for (&m.wide_graphs, 0..) |*wg, i| {
++                                if (wg.* == null) break :blk i;
++                            }
++                            unreachable;
++                        };
++                        m.wide_graph_misses += 1;
++                        m.wide_graphs[idx] = .{ .key = key, .exec = exec, .last_used = m.wide_graph_tick };
++                        if (std.c.getenv("TF_INKLING2_GRAPH_TRACE") != null and (m.wide_graph_misses % 16 == 0 or m.wide_graph_evicts > 0)) {
++                            std.log.info("Inkling wide graphs: hits={d} misses={d} evicts={d} held={d} cap={d} (rows={d} streams={d} tiles={d} lazy={} head16={})", .{ m.wide_graph_hits, m.wide_graph_misses, m.wide_graph_evicts, m.wideGraphCount(), m.wideGraphLimit(), key.rows, key.streams, key.n_tiles, key.lazy, key.head16 });
++                        }
++                        try m.wide_graphs[idx].?.exec.launchOn(s);
++                        if (m.lazyFor(heads)) try m.lazyTrace(s, heads);
++                        return;
++                    }
++                }
+             }
+-            try m.wide_graphs[idx].?.exec.launchOn(s);
+-            if (m.lazyFor(heads)) try m.lazyTrace(s, heads);
+-            return;
+         }
+         try visit.run(m, k, s, &r, head0, heads);
+         if (m.lazyFor(heads)) try m.lazyTrace(s, heads);
+@@ -1132,9 +1181,98 @@ pub const Model = struct {
+         return m.lazy != null and m.lazy_ok and heads > 0 and heads <= lazyRows();
+     }
+ 
++    fn wideGraphLimit(m: *Model) usize {
++        if (m.wide_graph_cap_cur == null) m.wide_graph_cap_cur = wideGraphCap();
++        return m.wide_graph_cap_cur.?;
++    }
++
++    fn wideGraphCount(m: *const Model) usize {
++        var n: usize = 0;
++        for (m.wide_graphs) |wg| if (wg != null) {
++            n += 1;
++        };
++        return n;
++    }
++
++    fn evictOldestWideGraph(m: *Model) bool {
++        var lru_idx: ?usize = null;
++        var lru_tick: u64 = std.math.maxInt(u64);
++        for (&m.wide_graphs, 0..) |*wg, i| {
++            if (wg.*) |e| {
++                if (e.last_used < lru_tick) {
++                    lru_tick = e.last_used;
++                    lru_idx = i;
++                }
++            }
++        }
++        const idx = lru_idx orelse return false;
++        if (m.wide_graphs[idx]) |*old| {
++            old.exec.deinit();
++            m.wide_graphs[idx] = null;
++            m.wide_graph_evicts += 1;
++            return true;
++        }
++        return false;
++    }
++
++    fn evictHalfWideGraphs(m: *Model) usize {
++        const held = m.wideGraphCount();
++        if (held == 0) return 0;
++        const drop = @max(@as(usize, 1), held / 2);
++        var evicted: usize = 0;
++        while (evicted < drop) : (evicted += 1) {
++            if (!m.evictOldestWideGraph()) break;
++        }
++        return evicted;
++    }
++
++    fn isRecoverableGraphError(err: anyerror) bool {
++        return err == error.GraphNotPermitted or err == error.OutOfDeviceMemory;
++    }
++
++    fn noteGraphRefusal(m: *Model, err: anyerror, rows: usize, streams: usize, held: usize, cap: usize) void {
++        m.graph_refusals += 1;
++        if (m.graph_refusals <= 4 or m.graph_refusals % 64 == 0) {
++            std.log.warn("Inkling 2 Mini: CUDA graph instantiation refused ({s}, rows={d}, streams={d}, wide_held={d}, cap={d}, refusals={d}); falling back to eager execution", .{ @errorName(err), rows, streams, held, cap, m.graph_refusals });
++        }
++    }
++
++    /// Captures and instantiates a decode graph, recovering cleanly from driver refusal (CUDA_ERROR_NOT_PERMITTED / OOM)
++    /// by shedding half of held wide graphs, tightening the active cap, and falling back to eager execution if still refused.
++    fn captureWithFallback(m: *Model, k: *const Kernels, s: cuda.Stream, r: *const visit.Rows, rows: usize, streams: usize) !?cuda.graph.Exec {
++        if (m.capture(k, s, r)) |exec| {
++            return exec;
++        } else |err| {
++            if (!isRecoverableGraphError(err)) return err;
++            const shed = m.evictHalfWideGraphs();
++            const remaining = m.wideGraphCount();
++            const cur_cap = m.wideGraphLimit();
++            if (shed > 0) {
++                const next_cap = @min(cur_cap, @max(@as(usize, 8), remaining));
++                m.wide_graph_cap_cur = next_cap;
++                if (m.capture(k, s, r)) |exec| {
++                    m.graph_refusals += 1;
++                    if (m.graph_refusals <= 4 or m.graph_refusals % 64 == 0) {
++                        std.log.warn("Inkling 2 Mini: CUDA graph instantiation recovered after shedding {d} wide graphs (err={s}, cap {d} -> {d})", .{ shed, @errorName(err), cur_cap, next_cap });
++                    }
++                    return exec;
++                } else |retry_err| {
++                    if (!isRecoverableGraphError(retry_err)) return retry_err;
++                    m.noteGraphRefusal(retry_err, rows, streams, m.wideGraphCount(), next_cap);
++                    m.graph_capture_cooldown = 64;
++                    return null;
++                }
++            }
++            m.noteGraphRefusal(err, rows, streams, remaining, cur_cap);
++            m.graph_capture_cooldown = 128;
++            return null;
++        }
++    }
++
+     /// A decode forward of `r.n` one-row windows, captured as a graph.
+     fn capture(m: *Model, k: *const Kernels, s: cuda.Stream, r: *const visit.Rows) !cuda.graph.Exec {
+         try s.synchronize();
++        if (m.host) |arena| if (arena.copy_s) |cs| try cs.synchronize();
+         try cuda.graph.beginCapture(s, .thread_local);
+         visit.run(m, k, s, r, 0, r.n) catch |e| {
+             if (cuda.graph.endCapture(s)) |g| {
+@@ -1163,3 +1301,12 @@ test "mini_model: promptRowsFor parses, clamps and 64-aligns TF_INKLING2_PROMPT_
+     try std.testing.expectEqual(@as(usize, 64), promptRowsFor("32"));
+     try std.testing.expectEqual(@as(usize, 4096), promptRowsFor("4100"));
+ }
++
++test "mini_model: wideGraphCapFor parses and clamps TF_INKLING2_WIDE_GRAPH_CAP" {
++    try std.testing.expectEqual(@as(usize, 48), wideGraphCapFor(null));
++    try std.testing.expectEqual(@as(usize, 48), wideGraphCapFor("bad"));
++    try std.testing.expectEqual(@as(usize, 0), wideGraphCapFor("0"));
++    try std.testing.expectEqual(@as(usize, 32), wideGraphCapFor("32"));
++    try std.testing.expectEqual(@as(usize, 64), wideGraphCapFor(" 64\n"));
++    try std.testing.expectEqual(@as(usize, 256), wideGraphCapFor("512"));
++}
+-- 
+2.53.0
+

@@ -1,0 +1,478 @@
+diff --git a/zig/src/families/inkling2/mini_backend.zig b/zig/src/families/inkling2/mini_backend.zig
+index 8a2c9ec..ebaa9bd 100644
+--- a/zig/src/families/inkling2/mini_backend.zig
++++ b/zig/src/families/inkling2/mini_backend.zig
+@@ -22,6 +22,12 @@ pub const round_rows = mm.round_rows;
+ const ring = 1024;
+ /// The widest window a stream verifies: the pending row and seven drafts (DSpark's block).
+ pub const verify_rows = 8;
++
++/// Effective max verify window per stream: 8 by default, or `min(16, max(8, suffixMaxDraft + 1))` when
++/// `TF_INKLING2_SUFFIX_SPEC=1` and `TF_INKLING2_SUFFIX_MAX_DRAFT > 7`.
++pub fn effectiveVerifyRows() usize {
++    return if (dflash.suffixSpecOn()) @min(mm.window_rows, @max(verify_rows, dflash.suffixMaxDraft() + 1)) else verify_rows;
++}
+ /// The taps a drafter may name: DSpark's, in its order.
+ pub const taps_wanted = [_]u32{ 5, 23, 41, 48 };
+ 
+@@ -132,7 +138,7 @@ const Lane = struct {
+ /// The positions a slot holds for a served window, in whole 1,024s, with room for a full window's last verify.
+ pub fn capacity(window: usize) !usize {
+     if (window == 0) return error.BadContext;
+-    return (try std.math.add(usize, window, 1023 + verify_rows)) / 1024 * 1024;
++    return (try std.math.add(usize, window, 1023 + effectiveVerifyRows())) / 1024 * 1024;
+ }
+ 
+ /// A prompt and its reply fit `physical` positions.
+@@ -298,7 +304,7 @@ pub const Mini = struct {
+         const copies = copyDrafts();
+         const sc: []const lanes.config.Cost = if (!sharedCostsOn()) &.{} else if (customSharedCosts()) |c| c else if (sm120ProfileOn()) &shared_costs_sm120 else if (pricingV2On()) &shared_costs_v2 else if (repriceOn()) &shared_costs else &shared_costs_old;
+         const wc: []const lanes.config.Cost = if (loneCostsOn()) &lone_costs else &.{};
+-        return .{ .copy_drafts = copies, .exact_width = verify_rows, .gpu_tokens = false, .mtp = false, .speculate = false, .hidden_rows = true, .plain_share = true, .batch_rows = round_rows, .max_streams = @intCast(@min(x.m.slots, round_rows)), .shared_costs = sc, .window_costs = wc, .window_costs_lone = true };
++        return .{ .copy_drafts = copies, .exact_width = @intCast(effectiveVerifyRows()), .gpu_tokens = false, .mtp = false, .speculate = false, .hidden_rows = true, .plain_share = true, .batch_rows = round_rows, .max_streams = @intCast(@min(x.m.slots, round_rows)), .shared_costs = sc, .window_costs = wc, .window_costs_lone = true };
+     }
+ 
+     /// A shared verify round's ms by total rows on one GB10 (TF_INKLING2_VERIFY_TRACE=1, 2026-11-26, FP8 attention,
+@@ -706,7 +712,7 @@ pub const Mini = struct {
+         // a sync and a few maps in every prompt chunk and decode window that reaches a new page (TF_INKLING2_PAGE_AHEAD=0:
+         // as it writes). The ledger leased these rows already, so this takes no memory the request did not hold.
+         if (x.m.pages) |pg| if (pageAheadOn()) {
+-            const end = @min(p.len + @as(usize, s.max_new) + verify_rows, pg.g.ring);
++            const end = @min(p.len + @as(usize, s.max_new) + effectiveVerifyRows(), pg.g.ring);
+             try pg.ensure(x.s, l.slot, l.fill.?, end);
+         };
+         if (x.vision) |v| {
+@@ -987,7 +993,7 @@ pub const Mini = struct {
+             masked = masked or w.masks.len != 0;
+             const l = x.lanes.getPtr(w.stream) orelse return error.UnknownStream;
+             try x.syncRule(w.stream, l);
+-            if (w.rows() > verify_rows) return error.WindowTooWide;
++            if (w.rows() > effectiveVerifyRows()) return error.WindowTooWide;
+             l.base = l.len;
+             l.rows.clearRetainingCapacity();
+             try l.rows.append(x.gpa, w.pending);
+@@ -1136,10 +1142,11 @@ pub const Mini = struct {
+ 
+     /// Rows [row, row + n) of the last forward's taps as the slot's own rows at positions [at, at + n).
+     fn holdRows(x: *Mini, l: *Lane, row: usize, at: u64, n: usize) !void {
+-        if (n > verify_rows) return error.WindowTooWide;
++        const vr = effectiveVerifyRows();
++        if (n > vr) return error.WindowTooWide;
+         const rb = x.m.tapRowBytes();
+         const h = x.held orelse return error.UnpreparedInkling2Taps;
+-        try x.d.check(x.d.api.cuMemcpyDtoDAsync_v2(h.ptr + l.slot * verify_rows * rb, x.m.taps + row * rb, n * rb, x.s.handle), "cuMemcpyDtoDAsync");
++        try x.d.check(x.d.api.cuMemcpyDtoDAsync_v2(h.ptr + l.slot * vr * rb, x.m.taps + row * rb, n * rb, x.s.handle), "cuMemcpyDtoDAsync");
+         l.held_at = at;
+         l.held_rows = n;
+     }
+@@ -1154,7 +1161,7 @@ pub const Mini = struct {
+         const x = self(ptr);
+         try validTaps(taps);
+         if (x.lanes.count() != 0) return error.TapsAfterStreams;
+-        if (x.held == null) x.held = try cuda.DeviceBuffer.alloc(x.d, x.m.slots * verify_rows * x.m.tapRowBytes());
++        if (x.held == null) x.held = try cuda.DeviceBuffer.alloc(x.d, x.m.slots * effectiveVerifyRows() * x.m.tapRowBytes());
+         x.m.dropGraphs();
+         x.m.taps_on = true;
+     }
+@@ -1171,7 +1178,7 @@ pub const Mini = struct {
+         if (count == 0) return f;
+         if (start >= l.held_at and start + count <= l.held_at + l.held_rows) {
+             var out = f;
+-            out.buffer = x.held.?.ptr + l.slot * verify_rows * rb;
++            out.buffer = x.held.?.ptr + l.slot * effectiveVerifyRows() * rb;
+             out.offset = (start - l.held_at) * rb;
+             return out;
+         }
+diff --git a/zig/src/families/inkling2/mini_dflash.zig b/zig/src/families/inkling2/mini_dflash.zig
+index 4f04ad3..7097e1a 100644
+--- a/zig/src/families/inkling2/mini_dflash.zig
++++ b/zig/src/families/inkling2/mini_dflash.zig
+@@ -170,6 +170,24 @@ fn suffixMinK() usize {
+ 
+ const suffix_max_k: usize = 8;
+ const suffix_max_scan: usize = 262_144;
++/// Upper bound on suffix-lookup draft depth, bounded by Mini's decode window (`mm.window_rows - 1 = 15`).
++pub const max_suffix_draft: usize = mm.window_rows - 1;
++
++/// Parse `TF_INKLING2_SUFFIX_MAX_DRAFT` (default `depth = 7`, clamped to `[1, max_suffix_draft]`).
++pub fn suffixMaxDraftFor(raw: ?[]const u8) usize {
++    const text = raw orelse return depth;
++    const parsed = std.fmt.parseInt(usize, std.mem.trim(u8, text, " \t\r\n"), 10) catch return depth;
++    return std.math.clamp(parsed, 1, max_suffix_draft);
++}
++
++/// TF_INKLING2_SUFFIX_MAX_DRAFT (default 7, up to 15): max draft tokens proposed on CPU suffix-lookup hits.
++pub fn suffixMaxDraft() usize {
++    const S = struct {
++        var v: ?usize = null;
++    };
++    if (S.v == null) S.v = suffixMaxDraftFor(if (std.c.getenv("TF_INKLING2_SUFFIX_MAX_DRAFT")) |e| std.mem.span(e) else null);
++    return S.v.?;
++}
+ 
+ /// Backwards n-gram suffix lookup over `tokens` (ending with `pending`): finds the longest match of length `k` in
+ /// `[min_k_in, suffix_max_k]` ending at an earlier position with at least 2 real continuation tokens, preferring
+@@ -389,13 +407,15 @@ const LaneState = struct {
+     bv_stats: bool = false, // with bv: the drafts are the keyed race's (laws exported for statistics only)
+     from_suffix: bool = false, // the last hold was proposed on CPU via prompt suffix lookup (skip GPU DFlash2)
+     used_for_verify: bool = false, // heldFn read these drafts into a verification window
++    suffix_buf: [max_suffix_draft]u32 = @splat(0), // host buffer for wide CPU suffix drafts (up to 15 tokens)
+ 
+     fn draft(l: *const LaneState, i: usize) u32 {
+-        return l.walk[1 + i];
++        return if (l.from_suffix) l.suffix_buf[i] else l.walk[1 + i];
+     }
+ 
+     /// Draft i's log-chance under the selector (the softmax of its step's 16 soft-capped scores).
+     fn own(l: *const LaneState, i: usize) f64 {
++        if (l.from_suffix) return @log(@as(f64, 0.85));
+         const c: f32 = @bitCast(l.walk[block + 1 + i]);
+         if (!(c > 0) or !std.math.isFinite(c)) return -20;
+         return @log(@min(@as(f64, c), 1));
+@@ -939,7 +959,8 @@ pub const Drafter = struct {
+     fn factsFn(ptr: *anyopaque) dr.Facts {
+         const x = self(ptr);
+         const costs: []const HoldCost = if (!costsOn()) &.{} else if (customHoldCosts()) |c| c else if (sm120ProfileOn()) &hold_costs_sm120 else if (pricingV2On()) &hold_costs_v2 else if (repriceOn()) &hold_costs else &hold_costs_old;
+-        return .{ .depth = depth, .step_ms = 0, .fixed_block = true, .plain_guard = true, .batched = true, .stream_bytes = laneBytes(), .hold_costs = costs, .chances = x.chances, .slack = if (x.chances) depth else 0, .confidence_floor = confidence(), .fresh_holds = x.vcap, .fresh_lone = x.vcap };
++        const eff_depth: u32 = if (suffixSpecOn()) @intCast(@max(depth, suffixMaxDraft())) else depth;
++        return .{ .depth = eff_depth, .step_ms = 0, .fixed_block = true, .plain_guard = true, .batched = true, .stream_bytes = laneBytes(), .hold_costs = costs, .chances = x.chances, .slack = if (x.chances) eff_depth else 0, .confidence_floor = confidence(), .fresh_holds = x.vcap, .fresh_lone = x.vcap };
+     }
+ 
+     fn openFn(ptr: *anyopaque, s: *Stream) anyerror!void {
+@@ -994,12 +1015,13 @@ pub const Drafter = struct {
+ 
+     fn heldFn(ptr: *anyopaque, streams: []const *Stream, out: []const []u32) anyerror!void {
+         const x = self(ptr);
++        const wide_suffix = suffixSpecOn() and suffixMaxDraft() > depth;
+         for (streams, out) |s, toks| {
+             const l = x.lanes.getPtr(s) orelse return error.DraftStreamUnknown;
+-            if (toks.len > l.held) return error.DraftHeldFewer;
++            if (toks.len > l.held and !(wide_suffix and !l.from_suffix and l.held > 0)) return error.DraftHeldFewer;
+             try x.fetch(l);
+             l.used_for_verify = true;
+-            for (toks, 0..) |*t, i| t.* = l.draft(i);
++            for (toks, 0..) |*t, i| t.* = l.draft(@min(i, l.held - 1));
+         }
+     }
+ 
+@@ -1009,22 +1031,27 @@ pub const Drafter = struct {
+         const x = self(ptr);
+         if (!x.chances) return false;
+         const l = x.lanes.getPtr(s) orelse return false;
+-        if (out.len > l.held) return false;
++        const wide_suffix = suffixSpecOn() and suffixMaxDraft() > depth;
++        if (out.len > l.held and !(wide_suffix and !l.from_suffix)) return false;
+         if (x.lanes.count() > 1 and !x.chances_shared) return false;
+         if (out.len == 0) return true;
+         if (l.from_suffix) {
+             var run: f64 = 1;
+-            for (out) |*o| {
++            for (out, 0..) |*o, i| {
+                 run *= 0.85;
+-                o.* = run;
++                o.* = if (i < l.held) run else 0;
+             }
+             return true;
+         }
+         try x.fetch(l);
+         var run: f64 = 1;
+         for (out, 0..) |*o, i| {
+-            run *= x.landing.chance(s.sampling != null, l.own(i));
+-            o.* = run;
++            if (i < l.held) {
++                run *= x.landing.chance(s.sampling != null, l.own(i));
++                o.* = run;
++            } else {
++                o.* = 0;
++            }
+         }
+         return true;
+     }
+@@ -1391,15 +1418,13 @@ pub const Drafter = struct {
+             if (anchor + block > std.math.maxInt(i32)) return error.DraftContextGap;
+             const want = @min(item.depth, depth);
+             if (use_suffix) {
+-                var proposed: [depth]u32 = undefined;
+-                if (suffixLookup(item.tokens, item.pending, min_k, x.vocab, proposed[0..want])) |_| {
++                const suf_want: u32 = @min(item.depth, @as(u32, @intCast(suffixMaxDraft())));
++                var proposed: [max_suffix_draft]u32 = undefined;
++                if (suffixLookup(item.tokens, item.pending, min_k, x.vocab, proposed[0..suf_want])) |_| {
+                     l.walk[0] = item.pending;
+-                    for (0..want) |j| {
+-                        l.walk[1 + j] = proposed[j];
+-                        l.walk[block + 1 + j] = @bitCast(@as(f32, 0.85));
+-                    }
++                    @memcpy(l.suffix_buf[0..suf_want], proposed[0..suf_want]);
+                     l.anchor = anchor;
+-                    l.held = want;
++                    l.held = suf_want;
+                     l.fetched = true;
+                     l.bv = false;
+                     l.bv_stats = false;
+@@ -1407,7 +1432,7 @@ pub const Drafter = struct {
+                     l.used_for_verify = false;
+                     l.holds += 1;
+                     x.suffix_hits += 1;
+-                    x.suffix_proposed += want;
++                    x.suffix_proposed += suf_want;
+                     continue;
+                 }
+                 x.dflash_hits += 1;
+@@ -1661,3 +1686,12 @@ test "suffixLookup matches longest n-gram (4..8), breaks ties by recency, and sk
+     try std.testing.expectEqual(@as(?usize, null), suffixLookup(&hist, 999, 4, 1000, &out));
+     try std.testing.expectEqual(@as(?usize, null), suffixLookup(&hist, 6, 4, 50, &out));
+ }
++
++test "dflash: suffixMaxDraftFor defaults to 7 and clamps to [1, mm.window_rows - 1]" {
++    try std.testing.expectEqual(@as(usize, 7), suffixMaxDraftFor(null));
++    try std.testing.expectEqual(@as(usize, 7), suffixMaxDraftFor("bad"));
++    try std.testing.expectEqual(@as(usize, 1), suffixMaxDraftFor("0"));
++    try std.testing.expectEqual(@as(usize, 10), suffixMaxDraftFor("10"));
++    try std.testing.expectEqual(@as(usize, 12), suffixMaxDraftFor(" 12 "));
++    try std.testing.expectEqual(@as(usize, 15), suffixMaxDraftFor("16"));
++}
+diff --git a/zig/src/families/inkling2/mini_disk.zig b/zig/src/families/inkling2/mini_disk.zig
+index 7d781c4..89895cc 100644
+--- a/zig/src/families/inkling2/mini_disk.zig
++++ b/zig/src/families/inkling2/mini_disk.zig
+@@ -46,6 +46,22 @@ pub fn wantedBytes() u64 {
+     return if (g <= 0 or !std.math.isFinite(g)) 0 else @intFromFloat(g * (1 << 30));
+ }
+ 
++/// Parse `TF_INKLING2_NVME_IO_THREADS` (default 4, clamped to [1, 16]; 1 = single-threaded baseline).
++pub fn ioThreadsFor(raw: ?[]const u8) usize {
++    const text = raw orelse return 4;
++    const parsed = std.fmt.parseInt(usize, std.mem.trim(u8, text, " \t\r\n"), 10) catch return 4;
++    return std.math.clamp(parsed, 1, 16);
++}
++
++/// TF_INKLING2_NVME_IO_THREADS (default 4, clamped 1..16): worker threads for parallel NVMe KV pread + SHA-256 restore.
++pub fn ioThreads() usize {
++    const S = struct {
++        var v: ?usize = null;
++    };
++    if (S.v == null) S.v = ioThreadsFor(if (std.c.getenv("TF_INKLING2_NVME_IO_THREADS")) |e| std.mem.span(e) else null);
++    return S.v.?;
++}
++
+ /// TF_INKLING2_KV_DISK_TRACE=1: log NVMe KV cache hits, misses, writes, and evictions.
+ pub fn traceOn() bool {
+     const S = struct {
+@@ -636,10 +652,14 @@ pub const Store = struct {
+     }
+ 
+     pub fn readColBlocks(s: *Store, hash: [16]u8, expected_n_tokens: u32, blocks: []const u32) !void {
++        return s.readColBlocksWith(hash, expected_n_tokens, blocks, ioThreads());
++    }
++
++    fn readColBlocksWith(s: *Store, hash: [16]u8, expected_n_tokens: u32, blocks: []const u32, threads: usize) !void {
+         const arena = s.arena orelse return error.KvDiskNoArena;
+         var name_buf: [64]u8 = undefined;
+         const name = formatColName(&name_buf, hash);
+-        s.readBlocksVerified(name, magic_col, expected_n_tokens, arena, blocks, s.col_bytes) catch |e| {
++        s.readBlocksVerifiedWith(name, magic_col, expected_n_tokens, arena, blocks, s.col_bytes, threads) catch |e| {
+             s.purgeCorruptCol(hash, name);
+             return e;
+         };
+@@ -648,11 +668,56 @@ pub const Store = struct {
+         s.mutex.unlock(s.io);
+     }
+ 
++    /// Restore multiple column files in parallel (both pread QD and per-column SHA-256 scale across `ioThreads()`),
++    /// falling back cleanly to single-threaded reads when `TF_INKLING2_NVME_IO_THREADS=1`.
++    pub fn readColsBatch(s: *Store, hashes: []const [16]u8, col_rows: usize, block_slices: []const []const u32) !void {
++        if (hashes.len == 0) return;
++        const threads = ioThreads();
++        if (threads <= 1 or hashes.len == 1) {
++            for (0..hashes.len) |ci| {
++                try s.readColBlocksWith(hashes[ci], @intCast((ci + 1) * col_rows), block_slices[ci], threads);
++            }
++            return;
++        }
++        const Ctx = struct {
++            store: *Store,
++            hashes: []const [16]u8,
++            col_rows: usize,
++            block_slices: []const []const u32,
++            next: std.atomic.Value(usize) = .init(0),
++            failed: std.atomic.Value(bool) = .init(false),
++            errs: [16]?anyerror = @splat(null),
++
++            fn run(ctx: *@This(), wi: usize) void {
++                while (!ctx.failed.load(.acquire)) {
++                    const ci = ctx.next.fetchAdd(1, .monotonic);
++                    if (ci >= ctx.hashes.len) break;
++                    ctx.store.readColBlocksWith(ctx.hashes[ci], @intCast((ci + 1) * ctx.col_rows), ctx.block_slices[ci], 1) catch |e| {
++                        ctx.errs[wi] = e;
++                        ctx.failed.store(true, .release);
++                        return;
++                    };
++                }
++            }
++        };
++        const workers = @min(threads, @min(hashes.len, 16));
++        var ctx: Ctx = .{ .store = s, .hashes = hashes, .col_rows = col_rows, .block_slices = block_slices };
++        var spawned: [15]std.Thread = undefined;
++        var n_spawned: usize = 0;
++        for (1..workers) |wi| {
++            spawned[n_spawned] = std.Thread.spawn(.{ .stack_size = 512 << 10 }, Ctx.run, .{ &ctx, wi }) catch break;
++            n_spawned += 1;
++        }
++        ctx.run(0);
++        for (spawned[0..n_spawned]) |t| t.join();
++        for (ctx.errs[0 .. n_spawned + 1]) |maybe_e| if (maybe_e) |e| return e;
++    }
++
+     pub fn readTailBlocks(s: *Store, at: u32, hash: [16]u8, expected_bytes: usize, blocks: []const u32) !void {
+         const arena = s.arena orelse return error.KvDiskNoArena;
+         var name_buf: [80]u8 = undefined;
+         const name = formatTailName(&name_buf, at, hash);
+-        s.readBlocksVerified(name, magic_tail, at, arena, blocks, expected_bytes) catch |e| {
++        s.readBlocksVerifiedWith(name, magic_tail, at, arena, blocks, expected_bytes, ioThreads()) catch |e| {
+             s.purgeCorruptTail(.{ .at = at, .hash = hash }, name);
+             return e;
+         };
+@@ -661,7 +726,7 @@ pub const Store = struct {
+         s.mutex.unlock(s.io);
+     }
+ 
+-    fn readBlocksVerified(
++    fn readBlocksVerifiedWith(
+         s: *Store,
+         name: []const u8,
+         expected_magic: [8]u8,
+@@ -669,6 +734,7 @@ pub const Store = struct {
+         arena: *const mini_host.Arena,
+         blocks: []const u32,
+         expected_bytes: usize,
++        threads: usize,
+     ) !void {
+         var dir = try std.Io.Dir.cwd().openDir(s.io, s.dir_path, .{});
+         defer dir.close(s.io);
+@@ -688,6 +754,62 @@ pub const Store = struct {
+         {
+             return error.KvDiskHeaderMismatch;
+         }
++        const n_blocks = std.math.divCeil(usize, expected_bytes, mini_host.block) catch 0;
++        if (threads > 1 and n_blocks >= 2) {
++            const ReadCtx = struct {
++                io: std.Io,
++                file: std.Io.File,
++                arena: *const mini_host.Arena,
++                blocks: []const u32,
++                expected_bytes: usize,
++                n_blocks: usize,
++                next: std.atomic.Value(usize) = .init(0),
++                failed: std.atomic.Value(bool) = .init(false),
++                errs: [16]?anyerror = @splat(null),
++
++                fn run(rc: *@This(), wi: usize) void {
++                    while (!rc.failed.load(.acquire)) {
++                        const bi = rc.next.fetchAdd(1, .monotonic);
++                        if (bi >= rc.n_blocks) break;
++                        const off = bi * mini_host.block;
++                        const n = @min(rc.expected_bytes - off, mini_host.block);
++                        const dst = rc.arena.addr(rc.blocks[bi])[0..n];
++                        const got = rc.file.readPositionalAll(rc.io, dst, @sizeOf(Header) + off) catch |e| {
++                            rc.errs[wi] = e;
++                            rc.failed.store(true, .release);
++                            return;
++                        };
++                        if (got != n) {
++                            rc.errs[wi] = error.KvDiskShortRead;
++                            rc.failed.store(true, .release);
++                            return;
++                        }
++                    }
++                }
++            };
++            const workers = @min(threads, @min(n_blocks, 16));
++            var rc: ReadCtx = .{ .io = s.io, .file = f, .arena = arena, .blocks = blocks, .expected_bytes = expected_bytes, .n_blocks = n_blocks };
++            var spawned: [15]std.Thread = undefined;
++            var n_spawned: usize = 0;
++            for (1..workers) |wi| {
++                spawned[n_spawned] = std.Thread.spawn(.{ .stack_size = 512 << 10 }, ReadCtx.run, .{ &rc, wi }) catch break;
++                n_spawned += 1;
++            }
++            rc.run(0);
++            for (spawned[0..n_spawned]) |t| t.join();
++            for (rc.errs[0 .. n_spawned + 1]) |maybe_e| if (maybe_e) |e| return e;
++            var hasher = Sha256.init(.{});
++            var off: usize = 0;
++            while (off < expected_bytes) {
++                const bi = off / mini_host.block;
++                const n = @min(expected_bytes - off, mini_host.block);
++                hasher.update(arena.addr(blocks[bi])[0..n]);
++                off += n;
++            }
++            const digest = hasher.finalResult();
++            if (!std.mem.eql(u8, digest[0..16], &hdr.payload_hash)) return error.KvDiskChecksumMismatch;
++            return;
++        }
+         var hasher = Sha256.init(.{});
+         var off: usize = 0;
+         while (off < expected_bytes) {
+@@ -999,3 +1121,12 @@ test "mini_disk: filename formatting/parsing, restart reload, prefix match, corr
+         try std.testing.expect(s.stats().bytes <= 128);
+     }
+ }
++
++test "mini_disk: ioThreadsFor defaults to 4 and clamps TF_INKLING2_NVME_IO_THREADS to [1, 16]" {
++    try std.testing.expectEqual(@as(usize, 4), ioThreadsFor(null));
++    try std.testing.expectEqual(@as(usize, 4), ioThreadsFor("bad"));
++    try std.testing.expectEqual(@as(usize, 1), ioThreadsFor("0"));
++    try std.testing.expectEqual(@as(usize, 1), ioThreadsFor("1"));
++    try std.testing.expectEqual(@as(usize, 8), ioThreadsFor(" 8 "));
++    try std.testing.expectEqual(@as(usize, 16), ioThreadsFor("64"));
++}
+diff --git a/zig/src/families/inkling2/mini_native.zig b/zig/src/families/inkling2/mini_native.zig
+index 33d6d47..3e7e884 100644
+--- a/zig/src/families/inkling2/mini_native.zig
++++ b/zig/src/families/inkling2/mini_native.zig
+@@ -198,7 +198,7 @@ pub fn open(gpa: std.mem.Allocator, io: std.Io, ctx: *const cuda.Context, dir: [
+     return .{
+         .backend = own.b.backend(),
+         .facts = own.b.facts(),
+-        .rows = be.verify_rows,
++        .rows = @intCast(be.effectiveVerifyRows()),
+         .prompt_rows = @intCast(own.m.prompt_rows),
+         .stream_bytes = own.m.streamBytes(),
+         .free_streams = @intCast(n),
+@@ -214,7 +214,7 @@ pub fn open(gpa: std.mem.Allocator, io: std.Io, ctx: *const cuda.Context, dir: [
+             .page_tokens = @intCast(p.g.rowsPerPage()),
+             .lease_fixed = p.g.extra * p.g.page_bytes,
+             .host_bytes = if (own.m.host) |h| h.bytes() else 0,
+-            .lookahead = be.verify_rows,
++            .lookahead = @intCast(be.effectiveVerifyRows()),
+         } else null,
+     };
+ }
+diff --git a/zig/src/families/inkling2/mini_snap.zig b/zig/src/families/inkling2/mini_snap.zig
+index ef20a18..1bc9af1 100644
+--- a/zig/src/families/inkling2/mini_snap.zig
++++ b/zig/src/families/inkling2/mini_snap.zig
+@@ -627,15 +627,20 @@ fn restoreFromDiskInner(m: *mm.Model, s: cuda.Stream, slot: usize, prompt: []con
+     for (0..n_cols) |ci| {
+         const cblocks = try arena.take(cb);
+         errdefer arena.give(cblocks);
+-        disk.readColBlocks(match.col_hashes[ci], @intCast((ci + 1) * col_rows), cblocks) catch |e| {
+-            std.log.warn("Inkling 2 Mini NVMe KV: col {d} read failed ({s}); falling back to prefill", .{ ci, @errorName(e) });
+-            return e;
+-        };
+         const col = try arena.createCol(cblocks);
+         col.uncharged = true;
+         cols[ci] = col;
+         filled += 1;
+     }
++    if (n_cols > 0) {
++        const block_slices = try arena.gpa.alloc([]const u32, n_cols);
++        defer arena.gpa.free(block_slices);
++        for (cols, 0..) |col, ci| block_slices[ci] = col.blocks;
++        disk.readColsBatch(match.col_hashes, col_rows, block_slices) catch |e| {
++            std.log.warn("Inkling 2 Mini NVMe KV: col batch read failed ({s}); falling back to prefill", .{@errorName(e)});
++            return e;
++        };
++    }
+ 
+     const tblocks = try arena.take(tb);
+     errdefer arena.give(tblocks);

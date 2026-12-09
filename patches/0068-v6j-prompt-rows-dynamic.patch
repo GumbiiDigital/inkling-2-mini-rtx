@@ -1,0 +1,206 @@
+diff --git a/zig/src/families/inkling2/kernels.zig b/zig/src/families/inkling2/kernels.zig
+index bfe87c8..cf2c6f1 100644
+--- a/zig/src/families/inkling2/kernels.zig
++++ b/zig/src/families/inkling2/kernels.zig
+@@ -348,7 +348,7 @@ pub fn attend(k: *const Kernels, s: cuda.Stream, r: Rows, l: Layer, stride: u32,
+ 
+ /// TF_INKLING2_PROMPT_ATTN_V2=0: prompt attention reads the bias table tf_ink2_rel_table writes, as before (the
+ /// in-kernel bias is the same bits: each value the table's fma chain, rounded to bf16 alike).
+-fn promptV2On() bool {
++pub fn promptV2On() bool {
+     const S = struct {
+         var v: ?bool = null;
+     };
+@@ -356,6 +356,12 @@ fn promptV2On() bool {
+     return S.v.?;
+ }
+ 
++/// True when every prompt attention launch computes relative biases in-kernel (so `tab` only holds the 32 KiB
++/// transposed/packed proj during prefill, and only needs decode `round_rows` capacity for `relTable`).
++pub fn promptTabSlim(kv8: bool) bool {
++    return promptV2On() and fa2On() and slideOn() and (!kv8 or prompt8FastOn()) and std.c.getenv("TF_INKLING2_SLIDE_CHECK") == null;
++}
++
+ /// A prompt launch's blocks of prompt_pairs slots: a slot a (row, head); V2's global launches (`strips`) pad rows to
+ /// 8-row strips.
+ fn promptBlocks(r: Rows, strips: bool) u32 {
+@@ -650,7 +656,7 @@ fn kv8Expand(k: *const Kernels, s: cuda.Stream, r: Rows, l: Layer, kv: Cache) !?
+ const S_check = struct {
+     var on: bool = true;
+ };
+-const prompt_rows_max = 4096;
++const prompt_rows_max = 8192;
+ 
+ /// One stream's rows from which a sliding call takes tf_ink2_attn_slide (prompt passes).
+ pub const slide_rows = 64;
+diff --git a/zig/src/families/inkling2/mini_backend.zig b/zig/src/families/inkling2/mini_backend.zig
+index 6e084aa..b7d789a 100644
+--- a/zig/src/families/inkling2/mini_backend.zig
++++ b/zig/src/families/inkling2/mini_backend.zig
+@@ -770,7 +770,8 @@ pub const Mini = struct {
+         const p = s.prompt();
+         const at = l.fill.?;
+         if (s.isCancelled()) return error.Cancelled;
+-        var end = @min(p.len, (at / prompt_rows + 1) * prompt_rows);
++        const pr = x.m.prompt_rows;
++        var end = @min(p.len, (at / pr + 1) * pr);
+         for (s.reuse.marks) |mk| if (mk > at and mk < end) {
+             end = mk;
+         };
+diff --git a/zig/src/families/inkling2/mini_model.zig b/zig/src/families/inkling2/mini_model.zig
+index 0a17d15..1a7af67 100644
+--- a/zig/src/families/inkling2/mini_model.zig
++++ b/zig/src/families/inkling2/mini_model.zig
+@@ -15,8 +15,22 @@ const mini_host = @import("mini_host.zig");
+ 
+ const DeviceBuffer = cuda.DeviceBuffer;
+ 
+-/// Prompt rows a forward takes at most: one stream's chunk.
++/// Default prompt rows a forward takes at most: one stream's chunk (runtime override: TF_INKLING2_PROMPT_ROWS).
+ pub const prompt_rows = 4096;
++/// Upper bound for runtime prompt chunks (`TF_INKLING2_PROMPT_ROWS`, e.g. 6144 on 32 GB, 8192 on 96 GB).
++pub const max_prompt_rows = 8192;
++
++/// Runtime prompt chunk size from `TF_INKLING2_PROMPT_ROWS` (default 4096, clamped to [round_rows, max_prompt_rows], 64-aligned).
++pub fn promptRows() usize {
++    return promptRowsFor(if (std.c.getenv("TF_INKLING2_PROMPT_ROWS")) |v| std.mem.span(v) else null);
++}
++
++pub fn promptRowsFor(value: ?[]const u8) usize {
++    const raw = value orelse return prompt_rows;
++    const parsed = std.fmt.parseInt(usize, raw, 10) catch return prompt_rows;
++    const clamped = std.math.clamp(parsed, round_rows, max_prompt_rows);
++    return clamped - (clamped % 64);
++}
+ 
+ const WideGraphKey = struct {
+     rows: u16,
+@@ -198,6 +212,7 @@ pub const Model = struct {
+     c: *const config.Text,
+     context: usize, // positions a slot holds
+     slots: usize,
++    prompt_rows: usize = prompt_rows, // runtime prompt chunk cap (TF_INKLING2_PROMPT_ROWS)
+     sliding: attn.Layer,
+     full: attn.Layer,
+     kv: [2][config.max_visits]u64 = undefined, // a visit's K and V: [slots][kv][len][128] bf16 (kv8: e4m3 codes)
+@@ -311,6 +326,7 @@ pub const Model = struct {
+ 
+     fn blank(gpa: std.mem.Allocator, d: *const cuda.Driver, w: *const wts.Weights, context: usize, slots: usize, kv8: bool, shared_kv: bool) Model {
+         const full_kv8 = kv8 and !fullKvBf16On();
++        const pr = promptRows();
+         return .{
+             .kv8 = kv8,
+             .full_kv8 = full_kv8,
+@@ -321,8 +337,9 @@ pub const Model = struct {
+             .c = &w.config.text,
+             .context = context,
+             .slots = slots,
+-            .sliding = attn.Layer.sliding(w.config.text.window, if (promptRingOn()) window_rows else prompt_rows),
+-            .slide_p = attn.Layer.sliding(w.config.text.window, prompt_rows),
++            .prompt_rows = pr,
++            .sliding = attn.Layer.sliding(w.config.text.window, @intCast(if (promptRingOn()) window_rows else pr)),
++            .slide_p = attn.Layer.sliding(w.config.text.window, @intCast(pr)),
+             .ring_share = promptRingOn(),
+             .full = attn.Layer.global(@intCast(if (shared_kv) sharedRing(context, full_kv8, kv8) else context)),
+             .graphed = graphsOn(),
+@@ -573,7 +590,7 @@ pub const Model = struct {
+         m.backup = try m.alloc(m.slots * m.backup_slot);
+         m.n_sites = m.w.plan.visits.len * 4;
+         m.sites = try m.alloc(m.n_sites * @sizeOf(ops.RewindSite));
+-        m.taps = try m.alloc(prompt_rows * taps_n * @as(usize, t.hidden) * 2);
++        m.taps = try m.alloc(m.prompt_rows * taps_n * @as(usize, t.hidden) * 2);
+         var table: [config.max_visits * 4]ops.RewindSite = undefined;
+         var hist_off: usize = 0;
+         var backup_off: usize = 0;
+@@ -848,7 +865,7 @@ pub const Model = struct {
+ 
+     fn scratch(m: *Model, k: *const Kernels) !void {
+         const t = m.c;
+-        const r: usize = prompt_rows;
++        const r: usize = m.prompt_rows;
+         const h: usize = t.hidden;
+         const q: usize = @as(usize, t.local.q) * t.local.dim;
+         const kvw: usize = @as(usize, t.local.kv) * t.local.dim;
+@@ -903,7 +920,7 @@ pub const Model = struct {
+             .vc = try m.alloc(r * kvw * 2),
+             .qp = try m.alloc(r * q * 2),
+             .relp = try m.alloc(r * heads * t.d_rel * 2),
+-            .tab = try m.alloc(attn.tableBytes(r, @intCast(heads))),
++            .tab = try m.alloc(attn.tableBytes(if (attn.promptTabSlim(m.kv8)) round_rows else r, @intCast(heads))),
+             .part_o = try m.alloc(entries * attn.head_dim * 4),
+             .part_ml = try m.alloc(entries * 8),
+             .att = try m.alloc(r * q * 2),
+@@ -961,7 +978,7 @@ pub const Model = struct {
+             for (ch.tokens) |id| if (id >= m.c.vocab) return error.InvalidToken;
+             rows += ch.tokens.len;
+         }
+-        if (rows == 0 or rows > @as(usize, if (prompt) prompt_rows else round_rows) or (prompt and chains.len != 1)) return error.TooManyRows;
++        if (rows == 0 or rows > @as(usize, if (prompt) m.prompt_rows else round_rows) or (prompt and chains.len != 1)) return error.TooManyRows;
+         if (chains.len > round_rows or heads > round_rows or head0 + heads > rows) return error.TooManyRows;
+         for (chains) |ch| {
+             if (m.host) |arena| {
+@@ -1114,3 +1131,13 @@ test "the forward's launches type-check against the shared operators" {
+     std.testing.refAllDecls(Model);
+     std.testing.refAllDecls(Kernels);
+ }
++
++test "mini_model: promptRowsFor parses, clamps and 64-aligns TF_INKLING2_PROMPT_ROWS" {
++    try std.testing.expectEqual(@as(usize, 4096), promptRowsFor(null));
++    try std.testing.expectEqual(@as(usize, 4096), promptRowsFor("bad"));
++    try std.testing.expectEqual(@as(usize, 6144), promptRowsFor("6144"));
++    try std.testing.expectEqual(@as(usize, 8192), promptRowsFor("8192"));
++    try std.testing.expectEqual(@as(usize, 8192), promptRowsFor("16384"));
++    try std.testing.expectEqual(@as(usize, 64), promptRowsFor("32"));
++    try std.testing.expectEqual(@as(usize, 4096), promptRowsFor("4100"));
++}
+diff --git a/zig/src/families/inkling2/mini_native.zig b/zig/src/families/inkling2/mini_native.zig
+index 62566f3..77ff265 100644
+--- a/zig/src/families/inkling2/mini_native.zig
++++ b/zig/src/families/inkling2/mini_native.zig
+@@ -36,6 +36,7 @@ pub const Loaded = struct {
+     backend: lanes.backend.Backend,
+     facts: lanes.Model,
+     rows: u32,
++    prompt_rows: u32 = be.prompt_rows,
+     stream_bytes: usize,
+     free_streams: u32,
+     ctx: *anyopaque,
+@@ -128,7 +129,7 @@ pub fn open(gpa: std.mem.Allocator, io: std.Io, ctx: *const cuda.Context, dir: [
+     errdefer own.m.deinit();
+     own.b = try be.Mini.init(gpa, ctx.d, &own.m, &own.k, &own.x, own.s, own.w.config.image_token);
+     errdefer own.b.deinit();
+-    own.v = if (o.vision) |lim| try mini_vision.Images.init(gpa, io, ctx.d, dir, own.w.config, lim, mm.prompt_rows, n) else null;
++    own.v = if (o.vision) |lim| try mini_vision.Images.init(gpa, io, ctx.d, dir, own.w.config, lim, own.m.prompt_rows, n) else null;
+     own.m.vision = own.v;
+     own.b.vision = own.v;
+     if (own.v) |vis| std.log.info("Inkling 2 Mini vision: {d} layers, {d:.2} GiB weights, up to {d} image tokens / {d} images", .{ vis.c.layers, gib(vis.w.bytes), vis.limits.image_tokens, vis.limits.max_images });
+@@ -161,6 +162,7 @@ pub fn open(gpa: std.mem.Allocator, io: std.Io, ctx: *const cuda.Context, dir: [
+         .backend = own.b.backend(),
+         .facts = own.b.facts(),
+         .rows = be.verify_rows,
++        .prompt_rows = @intCast(own.m.prompt_rows),
+         .stream_bytes = own.m.streamBytes(),
+         .free_streams = @intCast(n),
+         .ctx = own,
+diff --git a/zig/src/families/inkling2/mini_visit.zig b/zig/src/families/inkling2/mini_visit.zig
+index 54e9355..803973c 100644
+--- a/zig/src/families/inkling2/mini_visit.zig
++++ b/zig/src/families/inkling2/mini_visit.zig
+@@ -51,7 +51,7 @@ pub const Rows = struct {
+             at += ch.tokens.len;
+         }
+         const group = m.c.local.q / m.c.local.kv;
+-        var tiles: [attn.tileCount(mm.prompt_rows, 3) + mm.round_rows]attn.Tile = undefined;
++        var tiles: [attn.tileCount(mm.max_prompt_rows, 3) + mm.round_rows]attn.Tile = undefined;
+         const n_tiles = try attn.tiles(segs[0][0..chains.len], group, &tiles);
+         try m.upload(s, m.s.ids, std.mem.sliceAsBytes(ints[0..rows]));
+         try m.upload(s, m.s.pos, std.mem.sliceAsBytes(ints[rows .. 2 * rows]));
+@@ -87,7 +87,7 @@ pub const Rows = struct {
+         }
+         const cs = [1][4]i32{.{ 0, @intCast(rows), @intCast(slot), 0 }};
+         const group = m.c.local.q / m.c.local.kv;
+-        var tiles: [attn.tileCount(mm.prompt_rows, 3) + 1]attn.Tile = undefined;
++        var tiles: [attn.tileCount(mm.max_prompt_rows, 3) + 1]attn.Tile = undefined;
+         const n_tiles = try attn.tiles(segs[0][0..1], group, &tiles);
+         try m.upload(s, m.s.pos, std.mem.sliceAsBytes(ints[0..rows]));
+         try m.upload(s, m.s.seg_of, std.mem.sliceAsBytes(ints[rows .. 2 * rows]));

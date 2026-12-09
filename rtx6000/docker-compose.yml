@@ -1,17 +1,18 @@
 # Self-contained 1-command Docker recipe for 1x NVIDIA RTX PRO 6000 Blackwell (96 GB VRAM)
-# (For bare-metal workstations & cloud GPUs; see ../colab/ for Google Colab G4!)
+# Single-weight default: Inkling-2-Mini-Derisked + TensorFold v6p (native reasoning_effort=auto)
 #
 # Quick start:
 #   cp .env.example .env            # edit MODEL_DIR, DRAFTER_DIR, TENSORFOLD_API_KEY
 #   docker compose up -d
 #
 # Endpoints (bound to localhost only by default):
-#   Proxy  (recommended): http://127.0.0.1:8888/v1  (Consensus Proxy v5.5 — Quorum-2 N=4 Tool DeepConf + Loop Guard + Context Compaction)
-#   Engine (direct):      http://127.0.0.1:8889/v1  (TensorFold v6h — 8x256K All-VRAM Shared KV + Full-Layer BF16 KV)
+#   Engine (Direct v6p auto): http://127.0.0.1:8889/v1  (lowest latency, zero proxy hop)
+#   Proxy  (Unified v6.2):    http://127.0.0.1:8888/v1  (optional 4-tier routing, Quorum-2, Loop-Guard, Compaction;
+#                                                        pass "<SERVED_NAME>-direct" anytime to bypass consensus)
 
 services:
   tensorfold:
-    image: ${IMAGE:-tensorfold-inkling2:shared-kv-v6h}
+    image: ${IMAGE:-tensorfold-inkling2:shared-kv-v6p}
     container_name: inkling2-6000-engine
     restart: unless-stopped
     ipc: host
@@ -21,24 +22,52 @@ services:
       - "${MODEL_DIR:?Set MODEL_DIR in .env}:/models/ink:ro"
       - "${DRAFTER_DIR:?Set DRAFTER_DIR in .env}:/models/draft:ro"
       - nv-cache:/cache/nv
+      # Optional: uncomment to enable persistent NVMe KV cache across container restarts (0063 + 0072b)
+      # - kv-disk:/var/cache/inkling2-kv
     environment:
       TENSORFOLD_API_KEY: "${TENSORFOLD_API_KEY:?Set TENSORFOLD_API_KEY in .env}"
       TENSORFOLD_MEMORY_RESERVE_GIB: "${TENSORFOLD_MEMORY_RESERVE_GIB:-4}"
       CUDA_CACHE_PATH: "/cache/nv"
-      # v6h All-VRAM Shared KV + Mixed-Precision Full-Layer BF16 KV + sm120 Cost Profile
+      # --- Memory & All-VRAM Shared Paged KV (96 GB VRAM) ---
       TF_INKLING2_SHARED_KV: "1"
       TF_INKLING2_KV_HOST_GIB: "${KV_HOST_GIB:-0}"
       TF_INKLING2_FULL_KV_BF16: "${FULL_KV_BF16:-1}"
-      TF_INKLING2_COST_PROFILE: "sm120"
-      TF_INKLING2_THINK_WARN_MAX: "${THINK_WARN_MAX:-32768}"
       TF_REASONING_FIELD: "${TF_REASONING_FIELD:-both}"
-      # RTX PRO 6000 (96 GB) sm120 kernel tuning
-      TF_INKLING2_ATTN_FP8: "${TF_INKLING2_ATTN_FP8:-1}"
-      TF_INKLING2_ATTN_FP8_TC: "${TF_INKLING2_ATTN_FP8_TC:-1}"
-      TF_INKLING2_PREFILL_TC: "${TF_INKLING2_PREFILL_TC:-1}"
-      TF_NVFP4_SPLIT_DOWN: "${TF_NVFP4_SPLIT_DOWN:-1}"
+      TF_INKLING2_THINK_WARN_MAX: "${THINK_WARN_MAX:-32768}"
+      # --- SM120 Calibrated Speculative Cost Curve (RTX PRO 6000 Measured Exact) ---
+      # Leave TF_INKLING2_DRAFT_CONFIDENCE UNSET (setting it disables vcap).
+      TF_INKLING2_COST_PROFILE: "sm120"
+      TF_INKLING2_SHARED_COSTS_SPEC: "${SHARED_COSTS_SPEC:-1:10.2,2:10.98,3:11.94,4:12.40,5:13.04,6:13.68,7:14.10,8:14.68,10:15.73,12:16.75,14:17.31,16:20.21,20:21.74,24:23.03,28:24.49,32:25.72,36:27.93,40:29.45,48:33.0,64:40.0}"
+      TF_INKLING2_HOLD_COSTS_SPEC: "${HOLD_COSTS_SPEC:-1:0.83,2:0.85,3:0.94,4:0.96,5:1.22,8:1.23}"
+      # --- Verified v6p SM120 Kernel & Occupancy Flags (RTX PRO 6000 Winners) ---
+      TF_INKLING2_SLIDING_V2: "1"
+      TF_INKLING2_CONV_V2: "1"
+      TF_INKLING2_QKV_V2: "1"
+      TF_INKLING2_COMBINE_V2: "1"
       TF_INKLING2_PDL: "${TF_INKLING2_PDL:-1}"
-      TF_INKLING2_GLOBAL_ZCAP: "${TF_INKLING2_GLOBAL_ZCAP:-0}"
+      TF_INKLING2_DFLASH_CHUNKS: "${DFLASH_CHUNKS:-32}"
+      TF_QMMF_HALF_BELOW: "${QMMF_HALF_BELOW:-600}"
+      TF_INKLING2_PROMPT_ROWS: "${PROMPT_ROWS:-8192}"
+      TF_INKLING2_WIDE_GRAPH_CAP: "${WIDE_GRAPH_CAP:-48}"
+      # --- Explicitly Disabled / Rejected Kernels ---
+      TF_INKLING2_LOOP_V2: "0"
+      TF_INKLING2_MOE_V2: "0"
+      TF_INKLING2_MOE_GLUE_V2: "0"
+      TF_INKLING2_EXPERTS_SM120: "0"
+      TF_INKLING2_LOOP_LIN_V2: "0"
+      TF_INKLING2_LOOP_DOWN_V2: "0"
+      # --- Hybrid Suffix-Lookup Speculation (0062 + 0072) ---
+      TF_INKLING2_SUFFIX_SPEC: "${SUFFIX_SPEC:-1}"
+      TF_INKLING2_SUFFIX_MAX_DRAFT: "${SUFFIX_MAX_DRAFT:-15}"
+      # --- Native Adaptive Effort + Soft Think Landing + Two-Phase Answer Temp (0079 + 0070 + 0078 + 0069) ---
+      TF_INKLING2_ADAPTIVE_TEMPLATE_EFFORT: "${ADAPTIVE_TEMPLATE_EFFORT:-max}"
+      TF_INKLING2_ADAPTIVE_CONF_THR: "${ADAPTIVE_CONF_THR:-0.75}"
+      TF_INKLING2_ADAPTIVE_CUE_THR: "${ADAPTIVE_CUE_THR:-1}"
+      TF_INKLING2_AUTO_THINK_LANDING: "${AUTO_THINK_LANDING:-1}"
+      TF_INKLING2_AUTO_ANSWER_RESERVE: "${AUTO_ANSWER_RESERVE:-4096}"
+      TF_INKLING2_ANSWER_TEMP: "${ANSWER_TEMP:-0.0}"
+      # --- NVMe KV Cache Threads (0063 + 0072b; set KV_DISK_DIR to activate disk cache) ---
+      TF_INKLING2_NVME_IO_THREADS: "${NVME_IO_THREADS:-8}"
     command:
       - tensorfold-native
       - serve
@@ -63,7 +92,7 @@ services:
       - "${TOP_K:-0}"
       - --thinking
       - --reasoning-effort
-      - "${REASONING_EFFORT:-max}"
+      - "${REASONING_EFFORT:-auto}"
       - --kv-cache
       - "${KV_DTYPE:-fp8}"
       - --drafter
@@ -91,7 +120,7 @@ services:
       retries: 30
       start_period: 60s
 
-  consensus_proxy:
+  unified_proxy:
     image: python:3.12-slim
     container_name: inkling2-6000-proxy
     restart: unless-stopped
@@ -101,25 +130,35 @@ services:
     ports:
       - "127.0.0.1:${PROXY_PORT:-8888}:8888"
     volumes:
-      - ../proxy/consensus_v5_proxy.py:/app/consensus_v5_proxy.py:ro
+      - ../proxy/unified_proxy_v6.py:/app/unified_proxy_v6.py:ro
     environment:
       PYTHONUNBUFFERED: "1"
       BIND: "0.0.0.0"
       PORT: "8888"
-      UPSTREAM: "http://tensorfold:8889"
+      PROXY_PROFILE: "6000"
+      BACKEND: "http://tensorfold:8889"
+      ENGINE_HAS_0079: "${ENGINE_HAS_0079:-1}"
       TENSORFOLD_API_KEY: "${TENSORFOLD_API_KEY:?Set TENSORFOLD_API_KEY in .env}"
-      DEFAULT_CONSENSUS: "${DEFAULT_CONSENSUS:-1}"
-      TOOL_CONSENSUS_RTOK: "${TOOL_CONSENSUS_RTOK:-6000}"
-      TOOL_QUORUM_CANCEL: "${TOOL_QUORUM_CANCEL:-1}"
+      ALLOW_ARBITER: "${ALLOW_ARBITER:-0}"
+      NONTOOL_FAST_RTOK_6000: "${NONTOOL_FAST_RTOK_6000:-4096}"
       LOOP_GUARD: "${LOOP_GUARD:-1}"
-      TOOL_THINK_BUDGET: "${TOOL_THINK_BUDGET:-20480}"
       CONTEXT_COMPACT: "${CONTEXT_COMPACT:-1}"
       CONTEXT_WINDOW: "${CONTEXT:-262144}"
-      CONSENSUS_PY_TOOL: "${CONSENSUS_PY_TOOL:-1}"
+      NONTOOL_PY_TOOL: "${NONTOOL_PY_TOOL:-1}"
     command:
       - python3
       - -u
-      - /app/consensus_v5_proxy.py
+      - /app/unified_proxy_v6.py
+      - --profile
+      - "6000"
+      - --bind
+      - "0.0.0.0"
+      - --port
+      - "8888"
+      - --backend
+      - "http://tensorfold:8889"
+      - --engine-has-0079
+      - "${ENGINE_HAS_0079:-1}"
     healthcheck:
       test:
         - CMD
@@ -133,3 +172,4 @@ services:
 
 volumes:
   nv-cache:
+  # kv-disk:

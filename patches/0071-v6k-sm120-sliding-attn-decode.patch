@@ -1,0 +1,417 @@
+diff --git a/zig/kernels/cuda/inkling2/attention.cu b/zig/kernels/cuda/inkling2/attention.cu
+index 7259b8d..cd1c879 100644
+--- a/zig/kernels/cuda/inkling2/attention.cu
++++ b/zig/kernels/cuda/inkling2/attention.cu
+@@ -749,3 +749,251 @@ extern "C" __global__ void __launch_bounds__(128)
+         attnTile<false, false, true>(q, kc, vc, tab, segs, tiles, part_o, part_ml, heads, kv_heads, ring, window, chunk,
+                                      c0, chunks, scale, split, ks, vs, nullptr, nullptr, zb);
+ }
++
++// ---- SM120 sliding-window decode attention (TF_INKLING2_SLIDING_V2): 4-warp collaborative Q*K^T & P*V ----
++// Eliminates 3/4 idle warps on decode tiles (total = 3..24 pairs), shrinks smem from 68 KiB to 37.25 KiB (2 CTAs/SM),
++// and supports 64-key split-KV chunks (mode 1: 48 -> 144 CTAs at B=1, 384 -> 1152 at B=8, single K/V load per CTA even
++// on multi-row verify windows) as well as 256-key 0-ULP bit-exact chunks (mode 2), for both BF16 and FP8 KV caches.
++namespace ink2 {
++
++template <bool KV8>
++__device__ __forceinline__ void attnSlideV2(const uint16_t* __restrict__ q, const uint16_t* __restrict__ kc,
++                                            const uint16_t* __restrict__ vc, const uint16_t* __restrict__ tab,
++                                            const Seg* __restrict__ segs, const int2* __restrict__ tiles,
++                                            float* __restrict__ part_o, float2* __restrict__ part_ml, int heads,
++                                            int kv_heads, int ring, int window, int chunk, int chunks, float scale,
++                                            const float* __restrict__ ksc, const float* __restrict__ vsc) {
++    __shared__ __align__(16) uint16_t ks[kKeys * kPad];
++    __shared__ __align__(16) uint16_t vs[kKeys * kPad];
++    __shared__ float sh_mx[4][16];
++    __shared__ uint32_t sh_p[8][32][2];
++    __shared__ float sh_l[4][32][2];
++
++    const int2 tile = tiles[blockIdx.x];
++    const Seg s = segs[tile.x];
++    const int group = heads / kv_heads;
++    const int total = s.n * group;
++    const int m0 = tile.y;
++    const int m_last = min(m0 + 63, total - 1);
++    const int tile_hi = s.p0 + m_last / group;
++    const int tile_lo = max(0, s.p0 + m0 / group - window + 1);
++    const int kvh = blockIdx.y;
++    const int c = tile_lo / chunk + static_cast<int>(blockIdx.z);
++    const int b_lo = c * chunk, b_hi = b_lo + chunk - 1;
++    if (b_lo > tile_hi || b_hi < tile_lo) return;
++
++    const int k_lo = max(b_lo, tile_lo), k_hi = min(b_hi, tile_hi);
++    const int warp = threadIdx.x >> 5, lane = threadIdx.x & 31, g = lane >> 2, t = lane & 3;
++    const size_t head_base = headBase(s, ring, kvh), kst = keyStride(s, kv_heads);
++    const size_t sb = scaleBase(s, kv_heads, ring, kvh), ss = scaleStep(s);
++
++    auto loadTile = [&](int kt) {
++        const size_t slot0 = static_cast<size_t>(kt % ring);
++        for (int e = threadIdx.x; e < kKeys * (kDim / 8); e += 128) {
++            const int key = e >> 4, col = (e & 15) * 8;
++            const int kp = kt + key;
++            uint4 kv = make_uint4(0, 0, 0, 0), vv = make_uint4(0, 0, 0, 0);
++            if (kp >= k_lo && kp <= k_hi) {
++                const size_t at = head_base + (slot0 + key) * kst + col;
++                if constexpr (KV8) {
++                    kv = deq8(*reinterpret_cast<const uint2*>(reinterpret_cast<const uint8_t*>(kc) + at),
++                              ksc[sb + (slot0 + key) * ss]);
++                    vv = deq8(*reinterpret_cast<const uint2*>(reinterpret_cast<const uint8_t*>(vc) + at),
++                              vsc[sb + (slot0 + key) * ss]);
++                } else {
++                    kv = *reinterpret_cast<const uint4*>(kc + at);
++                    vv = *reinterpret_cast<const uint4*>(vc + at);
++                }
++            }
++            *reinterpret_cast<uint4*>(ks + key * kPad + col) = kv;
++            *reinterpret_cast<uint4*>(vs + key * kPad + col) = vv;
++        }
++    };
++
++    auto compute64 = [&](int kt, const uint32_t qa[8][4], const bool ok[2], const int pos[2], const int lo[2],
++                         const size_t prow[2], float acc[4][4], float m[2], float l[2]) {
++        // 1. Split Q*K^T across all 4 warps: warp w computes j = 2*w, 2*w+1 (16 keys of the 64-key tile).
++        float sc[2][4];
++        float mx_w[2] = {-INFINITY, -INFINITY};
++#pragma unroll
++        for (int jj = 0; jj < 2; ++jj) {
++            const int j = 2 * warp + jj;
++            sc[jj][0] = sc[jj][1] = sc[jj][2] = sc[jj][3] = 0.0f;
++            const uint16_t* krow = ks + (8 * j + g) * kPad + 2 * t;
++#pragma unroll
++            for (int k = 0; k < 8; ++k) {
++                const uint32_t b0 = *reinterpret_cast<const uint32_t*>(krow + 16 * k);
++                const uint32_t b1 = *reinterpret_cast<const uint32_t*>(krow + 16 * k + 8);
++                qmm_frag::mma(sc[jj], qa[k][0], qa[k][1], qa[k][2], qa[k][3], b0, b1);
++            }
++#pragma unroll
++            for (int e = 0; e < 4; ++e) {
++                const int i = e >> 1;
++                const int kp = kt + 8 * j + 2 * t + (e & 1);
++                const bool live = ok[i] && kp >= lo[i] && kp <= pos[i] && kp >= b_lo && kp <= b_hi;
++                const int d = pos[i] - kp;
++                const float bias = live && d < kExtent ? bf(tab[prow[i] * kExtent + d]) : 0.0f;
++                sc[jj][e] = live ? (sc[jj][e] * scale + bias) * kLog2e : -INFINITY;
++                mx_w[i] = fmaxf(mx_w[i], sc[jj][e]);
++            }
++        }
++#pragma unroll
++        for (int i = 0; i < 2; ++i) {
++            mx_w[i] = fmaxf(mx_w[i], __shfl_xor_sync(0xffffffffu, mx_w[i], 1));
++            mx_w[i] = fmaxf(mx_w[i], __shfl_xor_sync(0xffffffffu, mx_w[i], 2));
++            if (t == 0) sh_mx[warp][g + 8 * i] = mx_w[i];
++        }
++        __syncthreads();
++
++        // 2. Exact cross-warp max reduction + online softmax rescale + split bf16 P packing.
++        float alpha[2], mu[2];
++#pragma unroll
++        for (int i = 0; i < 2; ++i) {
++            const int r = g + 8 * i;
++            const float mx = fmaxf(fmaxf(sh_mx[0][r], sh_mx[1][r]), fmaxf(sh_mx[2][r], sh_mx[3][r]));
++            const float mn = fmaxf(m[i], mx);
++            mu[i] = mn == -INFINITY ? 0.0f : mn;
++            alpha[i] = exp2f(m[i] - mu[i]);
++            m[i] = mn;
++        }
++        float lw[2] = {0.0f, 0.0f};
++#pragma unroll
++        for (int jj = 0; jj < 2; ++jj) {
++            const int j = 2 * warp + jj;
++            uint16_t pv[4];
++#pragma unroll
++            for (int e = 0; e < 4; ++e) {
++                const int i = e >> 1;
++                pv[e] = tobf(exp2f(sc[jj][e] - mu[i]));
++                lw[i] += bf(pv[e]);
++            }
++            sh_p[j][lane][0] = pack(pv[0], pv[1]);
++            sh_p[j][lane][1] = pack(pv[2], pv[3]);
++        }
++        sh_l[warp][lane][0] = lw[0];
++        sh_l[warp][lane][1] = lw[1];
++#pragma unroll
++        for (int nl = 0; nl < 4; ++nl) {
++            acc[nl][0] *= alpha[0];
++            acc[nl][1] *= alpha[0];
++            acc[nl][2] *= alpha[1];
++            acc[nl][3] *= alpha[1];
++        }
++        __syncthreads();
++
++        if (warp == 0) {
++#pragma unroll
++            for (int i = 0; i < 2; ++i) {
++                l[i] = l[i] * alpha[i] + sh_l[0][lane][i] + sh_l[1][lane][i] + sh_l[2][lane][i] + sh_l[3][lane][i];
++            }
++        }
++
++        // 3. Split P*V across all 4 warps: warp w owns 4 output N-tiles (32 dims: 32*w .. 32*w + 31).
++#pragma unroll
++        for (int u = 0; u < 4; ++u) {
++            const uint32_t a0 = sh_p[2 * u][lane][0];
++            const uint32_t a1 = sh_p[2 * u][lane][1];
++            const uint32_t a2 = sh_p[2 * u + 1][lane][0];
++            const uint32_t a3 = sh_p[2 * u + 1][lane][1];
++            const uint16_t* v0 = vs + (16 * u + 2 * t) * kPad + g;
++#pragma unroll
++            for (int nl = 0; nl < 4; ++nl) {
++                const uint16_t* vp = v0 + 8 * (4 * warp + nl);
++                const uint32_t b0 = pack(vp[0], vp[kPad]);
++                const uint32_t b1 = pack(vp[8 * kPad], vp[9 * kPad]);
++                qmm_frag::mma(acc[nl], a0, a1, a2, a3, b0, b1);
++            }
++        }
++        __syncthreads();
++    };
++
++    const bool single_tile = (chunk == kKeys);
++    const int kt0 = k_lo & ~(kKeys - 1);
++    if (single_tile) {
++        loadTile(kt0);
++        __syncthreads();
++    }
++
++    for (int m_sub = 0; m_sub < 64 && m0 + m_sub < total; m_sub += 16) {
++        int mr[2], pos[2], lo[2];
++        bool ok[2];
++        size_t prow[2];
++        uint32_t qa[8][4];
++#pragma unroll
++        for (int i = 0; i < 2; ++i) {
++            mr[i] = m0 + m_sub + g + i * 8;
++            ok[i] = mr[i] < total;
++            const int lr = ok[i] ? mr[i] / group : 0;
++            pos[i] = ok[i] ? s.p0 + lr : -1;
++            lo[i] = max(0, pos[i] - window + 1);
++            prow[i] = static_cast<size_t>(s.row0 + lr) * heads + kvh * group + (ok[i] ? mr[i] % group : 0);
++        }
++#pragma unroll
++        for (int k = 0; k < 8; ++k) {
++#pragma unroll
++            for (int i = 0; i < 2; ++i) {
++                const uint32_t* src = reinterpret_cast<const uint32_t*>(q + prow[i] * kDim + 16 * k + 2 * t);
++                qa[k][i] = ok[i] ? src[0] : 0u;
++                qa[k][i + 2] = ok[i] ? src[4] : 0u;
++            }
++        }
++        float acc[4][4];
++#pragma unroll
++        for (int nl = 0; nl < 4; ++nl) acc[nl][0] = acc[nl][1] = acc[nl][2] = acc[nl][3] = 0.0f;
++        float m[2] = {-INFINITY, -INFINITY};
++        float l[2] = {0.0f, 0.0f};
++
++        if (single_tile) {
++            compute64(kt0, qa, ok, pos, lo, prow, acc, m, l);
++        } else {
++            for (int kt = kt0; kt <= k_hi; kt += kKeys) {
++                loadTile(kt);
++                __syncthreads();
++                compute64(kt, qa, ok, pos, lo, prow, acc, m, l);
++            }
++        }
++
++        if (warp == 0) {
++#pragma unroll
++            for (int i = 0; i < 2; ++i) {
++                l[i] += __shfl_xor_sync(0xffffffffu, l[i], 1);
++                l[i] += __shfl_xor_sync(0xffffffffu, l[i], 2);
++            }
++        }
++#pragma unroll
++        for (int i = 0; i < 2; ++i) {
++            if (!ok[i] || c < lo[i] / chunk || c > pos[i] / chunk || b_lo > pos[i]) continue;
++            const size_t at = prow[i] * chunks + (c - lo[i] / chunk);
++            if (warp == 0 && t == 0) part_ml[at] = make_float2(m[i], l[i]);
++            float* o = part_o + at * kDim + 2 * t;
++#pragma unroll
++            for (int nl = 0; nl < 4; ++nl) {
++                const int n = 4 * warp + nl;
++                *reinterpret_cast<float2*>(o + 8 * n) = make_float2(acc[nl][2 * i], acc[nl][2 * i + 1]);
++            }
++        }
++    }
++}
++
++}  // namespace ink2
++
++extern "C" __global__ void __launch_bounds__(128)
++    tf_ink2_attn_slide_v2(const uint16_t* __restrict__ q, const uint16_t* __restrict__ kc,
++                          const uint16_t* __restrict__ vc, const uint16_t* __restrict__ tab,
++                          const ink2::Seg* __restrict__ segs, const int2* __restrict__ tiles,
++                          float* __restrict__ part_o, float2* __restrict__ part_ml, int heads, int kv_heads, int ring,
++                          int window, int chunk, int chunks, float scale) {
++    ink2::attnSlideV2<false>(q, kc, vc, tab, segs, tiles, part_o, part_ml, heads, kv_heads, ring, window, chunk, chunks,
++                             scale, nullptr, nullptr);
++}
++
++extern "C" __global__ void __launch_bounds__(128)
++    tf_ink2_attn_slide8_v2(const uint16_t* __restrict__ q, const uint16_t* __restrict__ kc,
++                           const uint16_t* __restrict__ vc, const uint16_t* __restrict__ tab,
++                           const ink2::Seg* __restrict__ segs, const int2* __restrict__ tiles,
++                           float* __restrict__ part_o, float2* __restrict__ part_ml, int heads, int kv_heads, int ring,
++                           int window, int chunk, int chunks, float scale, const float* __restrict__ ksc,
++                           const float* __restrict__ vsc) {
++    ink2::attnSlideV2<true>(q, kc, vc, tab, segs, tiles, part_o, part_ml, heads, kv_heads, ring, window, chunk, chunks,
++                            scale, ksc, vsc);
++}
+diff --git a/zig/src/families/inkling2/kernels.zig b/zig/src/families/inkling2/kernels.zig
+index cf2c6f1..9421e8e 100644
+--- a/zig/src/families/inkling2/kernels.zig
++++ b/zig/src/families/inkling2/kernels.zig
+@@ -131,6 +131,8 @@ pub const Kernels = struct {
+     attn_slide8: cuda.Function,
+     attn_slide8_fast: cuda.Function,
+     attn_db: cuda.Function, // tf_ink2_attn with the next K/V tile prefetched (bf16 caches, TF_INKLING2_ATTN_DB)
++    attn_slide_v2: cuda.Function, // SM120 4-warp collaborative sliding decode (TF_INKLING2_SLIDING_V2)
++    attn_slide8_v2: cuda.Function,
+     // TF_INKLING2_PROMPT_ATTN_V2: the prompt launches with the bias in-kernel (no tf_ink2_rel_table), and its proj copy
+     attn_prompt_rel: cuda.Function,
+     attn_prompt8_rel: cuda.Function,
+@@ -183,6 +185,8 @@ pub const Kernels = struct {
+             .attn_slide8_rel = rel[3],
+             .proj_t = try pmod.function("tf_ink2_proj_t"),
+             .attn_db = attn_db,
++            .attn_slide_v2 = try mod.function("tf_ink2_attn_slide_v2"),
++            .attn_slide8_v2 = try mod.function("tf_ink2_attn_slide8_v2"),
+             .attn_slide = attn_slide,
+             .attn_slide8 = attn_slide8,
+             .attn_slide8_fast = attn_slide8_fast,
+@@ -441,6 +445,7 @@ fn attendWith(k: *const Kernels, s: cuda.Stream, r: Rows, l: Layer, stride: u32,
+     var a: cuda.Args = .{};
+     for ([_]u64{ q, kv.k, kv.v, tab, r.segs, r.tiles, part_o, part_ml }) |v| a.add(v);
+     var slots_rh = stride; // partials a row and head
++    var merge_chunk = l.chunk;
+     var per: u32 = 1; // partials a chunk: its sub-chunks' when split
+     if (l.window > 0 and r.streams == 1 and r.rows >= slide_rows and slideOn() and S_check.on and std.c.getenv("TF_INKLING2_SLIDE_CHECK") != null) {
+         // debug: the old path into `out`, kept aside, then the fused one, compared word for word
+@@ -505,11 +510,66 @@ fn attendWith(k: *const Kernels, s: cuda.Stream, r: Rows, l: Layer, stride: u32,
+         return goShared(sf, s, .{ .x = blocks, .y = r.kv_heads }, prompt_threads, if (pt != null) prompt_rel_shared else prompt_shared, &p);
+     }
+     if (l.window > 0) {
+-        for ([_]u32{ r.heads, r.kv_heads, l.ring, l.window, l.chunk, 0, stride }) |v| a.add(int(v));
+-        a.add(scale);
+-        a.add(int(0));
+-        addScales(&a, kv);
+-        try attnGo(k, s, kv, .{ .x = r.n_tiles, .y = r.kv_heads, .z = tileChunks(r.heads / r.kv_heads, l) }, &a);
++        const v2_mode = if (!r.prompt and S_v2_check.on) slidingV2Mode(k.sms) else 0;
++        const v2_chunk: u32 = if (v2_mode == 1) tile_keys else l.chunk;
++        var lv = l;
++        lv.chunk = v2_chunk;
++        const v2_stride = slotsFor(lv, 0);
++        const use_v2 = v2_mode > 0 and @as(usize, r.rows) * r.heads * v2_stride <= slots;
++        if (use_v2 and slidingV2CheckOn() and S_v2_check.on) {
++            const D = struct {
++                var keep: ?cuda.DeviceBuffer = null;
++                var res: ?cuda.DeviceBuffer = null;
++                var calls: usize = 0;
++            };
++            const n: usize = @as(usize, r.rows) * r.heads * head_dim;
++            const d = k.mod.d;
++            if (D.keep == null) {
++                D.keep = try cuda.DeviceBuffer.alloc(d, split_rows * 32 * head_dim * 2);
++                D.res = try cuda.DeviceBuffer.alloc(d, 16);
++            }
++            S_v2_check.on = false;
++            try attendWith(k, s, r, l, stride, slots, q, kv, tab, pt, part_o, part_ml, sink, gate, out);
++            S_v2_check.on = true;
++            try d.check(d.api.cuMemcpyDtoDAsync_v2(D.keep.?.ptr, out, n * 2, s.handle), "copy");
++            try d.check(d.api.cuMemsetD8Async(D.res.?.ptr, 0, 16, s.handle), "memset");
++            var sv: cuda.Args = .{};
++            for ([_]u64{ q, kv.k, kv.v, tab, r.segs, r.tiles, part_o, part_ml }) |v| sv.add(v);
++            for ([_]u32{ r.heads, r.kv_heads, l.ring, l.window, v2_chunk, v2_stride }) |v| sv.add(int(v));
++            sv.add(scale);
++            addScales(&sv, kv);
++            try go(if (kv.fp8()) k.attn_slide8_v2 else k.attn_slide_v2, s, .{ .x = r.n_tiles, .y = r.kv_heads, .z = tileChunks(r.heads / r.kv_heads, lv) }, 128, &sv);
++            var bm: cuda.Args = .{};
++            for ([_]u64{ part_o, part_ml, sink, gate, r.pos, out }) |v| bm.add(v);
++            for ([_]u32{ r.heads, l.window, v2_chunk, 0, v2_stride, 1 }) |v| bm.add(int(v));
++            try go(k.merge, s, .{ .x = r.rows * r.heads }, head_dim, &bm);
++            var cmp: cuda.Args = .{};
++            cmp.add(D.keep.?.ptr);
++            cmp.add(out);
++            cmp.add(int(n));
++            cmp.add(D.res.?.ptr);
++            try go(try k.pmod.function("tf_ink2_slide_cmp"), s, .{ .x = 256 }, 256, &cmp);
++            try s.synchronize();
++            var res: [4]u32 = undefined;
++            try cuda.memory.download(d, D.res.?.ptr, std.mem.sliceAsBytes(&res));
++            D.calls += 1;
++            if (res[0] != 0 or D.calls % 40 == 0) std.debug.print("[slide-v2-check] call {d} mode {d} rows {d}: {d} differing of {d}; first at {d} old {x} new {x}\n", .{ D.calls, v2_mode, r.rows, res[0], n, res[1], res[2], res[3] });
++            return;
++        }
++        if (use_v2) {
++            slots_rh = v2_stride;
++            merge_chunk = v2_chunk;
++            for ([_]u32{ r.heads, r.kv_heads, l.ring, l.window, v2_chunk, v2_stride }) |v| a.add(int(v));
++            a.add(scale);
++            addScales(&a, kv);
++            try go(if (kv.fp8()) k.attn_slide8_v2 else k.attn_slide_v2, s, .{ .x = r.n_tiles, .y = r.kv_heads, .z = tileChunks(r.heads / r.kv_heads, lv) }, 128, &a);
++        } else {
++            for ([_]u32{ r.heads, r.kv_heads, l.ring, l.window, l.chunk, 0, stride }) |v| a.add(int(v));
++            a.add(scale);
++            a.add(int(0));
++            addScales(&a, kv);
++            try attnGo(k, s, kv, .{ .x = r.n_tiles, .y = r.kv_heads, .z = tileChunks(r.heads / r.kv_heads, l) }, &a);
++        }
+     } else if (pt != null and fa2Rows(r)) {
+         // FA2: one pass over every key with the sink and gate fused, at every row count (chunk partials through
+         // tf_ink2_merge would be yet another fp32 order: a row's bits would hang on its chunk's block count)
+@@ -550,7 +610,7 @@ fn attendWith(k: *const Kernels, s: cuda.Stream, r: Rows, l: Layer, stride: u32,
+     }
+     var b: cuda.Args = .{};
+     for ([_]u64{ part_o, part_ml, sink, gate, r.pos, out }) |v| b.add(v);
+-    for ([_]u32{ r.heads, l.window, l.chunk, 0, slots_rh, per }) |v| b.add(int(v));
++    for ([_]u32{ r.heads, l.window, merge_chunk, 0, slots_rh, per }) |v| b.add(int(v));
+     try go(k.merge, s, .{ .x = r.rows * r.heads }, head_dim, &b);
+ }
+ 
+@@ -656,6 +716,35 @@ fn kv8Expand(k: *const Kernels, s: cuda.Stream, r: Rows, l: Layer, kv: Cache) !?
+ const S_check = struct {
+     var on: bool = true;
+ };
++const S_v2_check = struct {
++    var on: bool = true;
++};
++
++/// TF_INKLING2_SLIDING_V2=0|1|2: 0=off, 1=4-warp collaborative + 64-key split-KV (default ON on sms >= 96: 144 CTAs
++/// at B=1, 1152 at B=8, 37.25 KiB smem = 2 CTAs/SM), 2=4-warp collaborative + 256-key (0-ULP bit-exact to attn/attn8).
++pub fn slidingV2ModeFor(raw: ?[]const u8, sms: u32) u8 {
++    if (raw) |v| {
++        if (v.len > 0) switch (v[0]) {
++            '0' => return 0,
++            '1' => return 1,
++            '2' => return 2,
++            else => {},
++        };
++    }
++    return if (sms >= 96) 1 else 0;
++}
++
++fn slidingV2Mode(sms: u32) u8 {
++    return slidingV2ModeFor(if (std.c.getenv("TF_INKLING2_SLIDING_V2")) |v| std.mem.span(v) else null, sms);
++}
++
++fn slidingV2CheckOn() bool {
++    const S = struct {
++        var v: ?bool = null;
++    };
++    if (S.v == null) S.v = if (std.c.getenv("TF_INKLING2_SLIDING_V2_CHECK")) |e| e[0] == '1' else false;
++    return S.v.?;
++}
+ const prompt_rows_max = 8192;
+ 
+ /// One stream's rows from which a sliding call takes tf_ink2_attn_slide (prompt passes).
+@@ -779,3 +868,13 @@ pub fn partialSlot(l: Layer, c: usize, pos: usize) ?usize {
+ test {
+     _ = @import("kernels_test.zig");
+ }
++
++test "kernels: slidingV2ModeFor enables mode 1 on SM120 and honors TF_INKLING2_SLIDING_V2" {
++    try std.testing.expectEqual(@as(u8, 0), slidingV2ModeFor(null, 48));
++    try std.testing.expectEqual(@as(u8, 1), slidingV2ModeFor(null, 96));
++    try std.testing.expectEqual(@as(u8, 1), slidingV2ModeFor(null, 170));
++    try std.testing.expectEqual(@as(u8, 1), slidingV2ModeFor(null, 188));
++    try std.testing.expectEqual(@as(u8, 0), slidingV2ModeFor("0", 170));
++    try std.testing.expectEqual(@as(u8, 1), slidingV2ModeFor("1", 48));
++    try std.testing.expectEqual(@as(u8, 2), slidingV2ModeFor("2", 188));
++}

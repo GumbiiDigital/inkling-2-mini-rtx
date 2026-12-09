@@ -1,0 +1,569 @@
+diff --git a/zig/src/families/inkling2/inkling2.zig b/zig/src/families/inkling2/inkling2.zig
+index 4e0a930..e01d9b4 100644
+--- a/zig/src/families/inkling2/inkling2.zig
++++ b/zig/src/families/inkling2/inkling2.zig
+@@ -35,6 +35,7 @@ test {
+     _ = plan;
+     _ = mini_model;
+     _ = @import("mini_visit.zig");
++    _ = @import("mini_op_prof.zig");
+     _ = mini_weights;
+     _ = mini_dspark;
+     _ = mini_dflash;
+diff --git a/zig/src/families/inkling2/mini_dflash.zig b/zig/src/families/inkling2/mini_dflash.zig
+index cd7c496..a991f44 100644
+--- a/zig/src/families/inkling2/mini_dflash.zig
++++ b/zig/src/families/inkling2/mini_dflash.zig
+@@ -13,6 +13,7 @@ const mm = @import("mini_model.zig");
+ const ops = @import("ops.zig");
+ const hotvocab = @import("mini_hotvocab.zig");
+ const bv = @import("mini_bv.zig");
++const op_prof = @import("mini_op_prof.zig");
+ 
+ const dr = lanes.drafter;
+ const Stream = lanes.Stream;
+@@ -446,6 +447,7 @@ pub const Drafter = struct {
+     starts: u64 = 0, // i64 [max_batch]
+     froms: u64 = 0, // i64 [max_batch]
+     walks: u64 = 0, // u64 [max_batch]
++    prof_hold: op_prof.HoldProfiler = .{},
+     keys: u64 = 0, // DraftKey [max_batch]
+     c1: u64 = 0, // bf16 [window][H]
+     ctx: u64 = 0, // bf16 [window][H]
+@@ -877,6 +879,7 @@ pub const Drafter = struct {
+     }
+ 
+     pub fn deinit(x: *Drafter) void {
++        x.prof_hold.deinit();
+         for (&x.hold_graphs) |*row| for (row) |*g| if (g.*) |*e| {
+             e.deinit();
+             g.* = null;
+@@ -1447,6 +1450,7 @@ pub const Drafter = struct {
+         try cuda.copy_source.enqueue(x.d, x.walks, std.mem.sliceAsBytes(walks[0..gpu_s]), x.s);
+         if (keyed) try cuda.copy_source.enqueue(x.d, x.keys, std.mem.sliceAsBytes(keys[0..gpu_s]), x.s);
+         x.synced = false;
++        const prof_on = op_prof.on();
+         if (draftGraphsOn() and gpu_s <= max_batch) {
+             const g = &x.hold_graphs[gpu_s][@intFromBool(keyed)];
+             if (g.* == null) {
+@@ -1463,9 +1467,13 @@ pub const Drafter = struct {
+                 defer cg.deinit();
+                 g.* = try cg.instantiate();
+             }
++            if (prof_on) try x.prof_hold.start(x.d, x.s);
+             try g.*.?.launchOn(x.s);
++            if (prof_on) try x.prof_hold.stop(x.s, gpu_s, M);
+         } else {
++            if (prof_on) try x.prof_hold.start(x.d, x.s);
+             try x.pass(gpu_s, keyed);
++            if (prof_on) try x.prof_hold.stop(x.s, gpu_s, M);
+         }
+         for (states[0..gpu_s], depths[0..gpu_s]) |l, n| l.held = n;
+         x.passes += 1;
+diff --git a/zig/src/families/inkling2/mini_model.zig b/zig/src/families/inkling2/mini_model.zig
+index 0a17d15..e9f6408 100644
+--- a/zig/src/families/inkling2/mini_model.zig
++++ b/zig/src/families/inkling2/mini_model.zig
+@@ -9,6 +9,7 @@ const ops = @import("ops.zig");
+ const bf16x = @import("mini_bf16x.zig");
+ const loop = @import("loop.zig");
+ const visit = @import("mini_visit.zig");
++const op_prof = @import("mini_op_prof.zig");
+ const mini_vision = @import("mini_vision.zig");
+ const mini_pages = @import("mini_pages.zig");
+ const mini_host = @import("mini_host.zig");
+@@ -284,6 +285,8 @@ pub const Model = struct {
+     vision: ?*mini_vision.Images = null,
+     vision_slot: ?usize = null,
+     vision_p0: usize = 0,
++    /// Opt-in per-op CUDA-event profiler (TF_INKLING2_OP_PROFILE=1); zero allocations when off.
++    prof: op_prof.Profiler = .{},
+ 
+     fn alloc(m: *Model, bytes: usize) !u64 {
+         if (m.planned) |*p| {
+@@ -452,6 +455,7 @@ pub const Model = struct {
+     }
+ 
+     pub fn deinit(m: *Model) void {
++        m.prof.deinit(m.gpa);
+         if (m.attn8) |a| m.gpa.free(a);
+         for ([_]*[round_rows + 1]?cuda.graph.Exec{ &m.graphs, &m.graphs_lazy, &m.graphs16 }) |set| for (set) |*g| if (g.*) |*e| {
+             e.deinit();
+@@ -981,7 +985,7 @@ pub const Model = struct {
+         var r = try visit.Rows.stage(m, s, chains, rows, prompt);
+         if (m.lazyFor(heads)) try m.upload(s, m.lazy.?.info, std.mem.sliceAsBytes(m.lazy_rows[0..heads]));
+         // Decode forwards with every row's logits: launches depend only on (rows, streams, n_tiles, hist_on, lazy, taps_on).
+-        if (prompt or !m.graphed or head0 != 0 or heads != rows) {
++        if (prompt or !m.graphed or op_prof.activeFor(prompt) or head0 != 0 or heads != rows) {
+             try visit.run(m, k, s, &r, head0, heads);
+             if (m.lazyFor(heads)) try m.lazyTrace(s, heads);
+             return;
+diff --git a/zig/src/families/inkling2/mini_op_prof.zig b/zig/src/families/inkling2/mini_op_prof.zig
+new file mode 100644
+index 0000000..bdaf794
+--- /dev/null
++++ b/zig/src/families/inkling2/mini_op_prof.zig
+@@ -0,0 +1,253 @@
++//! Opt-in per-op CUDA-event profiler for Inkling 2 Mini (TF_INKLING2_OP_PROFILE=1).
++//! Zero overhead when unset or '0': a single cached byte check, zero CUDA events allocated,
++//! and decode CUDA graphs remain untouched.
++//!
++//! Modes:
++//!   TF_INKLING2_OP_PROFILE=1      profile decode forwards (B=1, B=8, verify windows) + dflash_hold
++//!   TF_INKLING2_OP_PROFILE=2|all  profile both decode and prompt prefill chunks + dflash_hold
++//!   TF_INKLING2_OP_PROFILE_EVERY  steps between periodic stderr summaries (default 32)
++const std = @import("std");
++const cuda = @import("cuda");
++
++pub const Op = enum(u8) {
++    norm_qkv = 0,
++    conv = 1,
++    attn_sliding = 2,
++    attn_full = 3,
++    o_proj_loop = 4,
++    moe_route_gemm = 5,
++    lm_head_bf16x = 6,
++    dflash_hold = 7,
++    embed_final = 8,
++};
++
++pub const op_count: usize = 9;
++pub const max_events: usize = 1024;
++pub const max_row_buckets: usize = 65; // 1..64 decode rows; 0 holds >64 / prompt chunks
++
++pub const Mode = enum(u8) { unknown, off, decode, all };
++
++var cached_mode: Mode = .unknown;
++var cached_every: usize = 0;
++
++pub fn mode() Mode {
++    if (cached_mode == .unknown) {
++        cached_mode = .off;
++        if (std.c.getenv("TF_INKLING2_OP_PROFILE")) |e| {
++            const span = std.mem.span(e);
++            if (span.len > 0 and span[0] != '0') {
++                cached_mode = if (span[0] == '2' or std.mem.eql(u8, span, "all")) .all else .decode;
++            }
++        }
++    }
++    return cached_mode;
++}
++
++pub inline fn on() bool {
++    return mode() != .off;
++}
++
++pub inline fn activeFor(prompt: bool) bool {
++    const m = mode();
++    return m == .all or (m == .decode and !prompt);
++}
++
++pub fn every() usize {
++    if (cached_every == 0) {
++        var n: usize = 32;
++        if (std.c.getenv("TF_INKLING2_OP_PROFILE_EVERY")) |e| {
++            n = std.fmt.parseInt(usize, std.mem.span(e), 10) catch 32;
++        }
++        cached_every = @max(1, n);
++    }
++    return cached_every;
++}
++
++const RowStat = struct {
++    calls: u64 = 0,
++    last_rows: usize = 0,
++    last_streams: usize = 0,
++    prompt: bool = false,
++    lazy_calls: u64 = 0,
++    total_us: f64 = 0,
++    op_us: [op_count]f64 = @splat(0),
++};
++
++fn printRowStat(st: *const RowStat) void {
++    if (st.calls == 0) return;
++    const n: f64 = @floatFromInt(st.calls);
++    const tot = st.total_us / n;
++    const denom = if (tot > 0) tot else 1.0;
++    const nq = st.op_us[@intFromEnum(Op.norm_qkv)] / n;
++    const cv = st.op_us[@intFromEnum(Op.conv)] / n;
++    const as = st.op_us[@intFromEnum(Op.attn_sliding)] / n;
++    const af = st.op_us[@intFromEnum(Op.attn_full)] / n;
++    const ol = st.op_us[@intFromEnum(Op.o_proj_loop)] / n;
++    const me = st.op_us[@intFromEnum(Op.moe_route_gemm)] / n;
++    const lh = st.op_us[@intFromEnum(Op.lm_head_bf16x)] / n;
++    const ef = st.op_us[@intFromEnum(Op.embed_final)] / n;
++    const kind: []const u8 = if (st.prompt) "prompt" else "decode";
++    std.debug.print(
++        "[op-prof] {s} B={d} S={d} (n={d}, lazy={d}) total={d:.1}us ({d:.3}ms) | " ++
++            "norm_qkv={d:.1}us({d:.1}%) conv={d:.1}us({d:.1}%) attn_sliding={d:.1}us({d:.1}%) " ++
++            "attn_full={d:.1}us({d:.1}%) o_proj_loop={d:.1}us({d:.1}%) moe_route_gemm={d:.1}us({d:.1}%) " ++
++            "lm_head_bf16x={d:.1}us({d:.1}%) embed_final={d:.1}us({d:.1}%)\n",
++        .{
++            kind,                st.last_rows,       st.last_streams,    st.calls,
++            st.lazy_calls,       tot,                tot / 1000.0,       nq,
++            100.0 * nq / denom,  cv,                 100.0 * cv / denom, as,
++            100.0 * as / denom,  af,                 100.0 * af / denom, ol,
++            100.0 * ol / denom,  me,                 100.0 * me / denom, lh,
++            100.0 * lh / denom,  ef,                 100.0 * ef / denom,
++        },
++    );
++}
++
++/// Per-forward chained CUDA-event recorder owned by `mini_model.Model`.
++/// Lazily allocates its event pool on first profiled call; zero allocation when profiling is off.
++pub const Profiler = struct {
++    events: ?[]cuda.Event = null,
++    ops: [max_events]Op = undefined,
++    count: usize = 0,
++    stats: ?[]RowStat = null,
++    announced: bool = false,
++
++    pub fn begin(p: *Profiler, gpa: std.mem.Allocator, d: *const cuda.Driver, s: cuda.Stream) !void {
++        if (p.events == null) {
++            const evs = try gpa.alloc(cuda.Event, max_events);
++            var created: usize = 0;
++            errdefer {
++                for (evs[0..created]) |*ev| ev.deinit();
++                gpa.free(evs);
++            }
++            while (created < max_events) : (created += 1) {
++                evs[created] = try cuda.Event.init(d, true);
++            }
++            const st = try gpa.alloc(RowStat, max_row_buckets);
++            @memset(st, .{});
++            p.events = evs;
++            p.stats = st;
++            if (!p.announced) {
++                p.announced = true;
++                std.log.info("Inkling 2 Mini op-profiler active (TF_INKLING2_OP_PROFILE={s}, every={d}): decode graphs bypassed for per-op CUDA event timing", .{ @tagName(mode()), every() });
++            }
++        }
++        p.count = 1;
++        try p.events.?[0].record(s);
++    }
++
++    pub fn mark(p: *Profiler, s: cuda.Stream, op: Op) !void {
++        const evs = p.events orelse return;
++        if (p.count >= evs.len) return;
++        try evs[p.count].record(s);
++        p.ops[p.count] = op;
++        p.count += 1;
++    }
++
++    pub fn finish(p: *Profiler, rows: usize, streams: usize, prompt: bool, lazy: bool) !void {
++        const evs = p.events orelse return;
++        const stats = p.stats orelse return;
++        if (p.count < 2) {
++            p.count = 0;
++            return;
++        }
++        const last = p.count - 1;
++        try evs[last].synchronize();
++        var step_us: [op_count]f64 = @splat(0);
++        var i: usize = 1;
++        while (i <= last) : (i += 1) {
++            const dt_ms = try cuda.Event.elapsedMs(evs[i - 1], evs[i]);
++            step_us[@intFromEnum(p.ops[i])] += @as(f64, dt_ms) * 1000.0;
++        }
++        const total_us: f64 = @as(f64, try cuda.Event.elapsedMs(evs[0], evs[last])) * 1000.0;
++        p.count = 0;
++
++        const bi: usize = if (prompt or rows >= max_row_buckets) 0 else rows;
++        const st = &stats[bi];
++        st.calls += 1;
++        st.last_rows = rows;
++        st.last_streams = streams;
++        st.prompt = prompt;
++        st.lazy_calls += @intFromBool(lazy);
++        st.total_us += total_us;
++        for (0..op_count) |k| st.op_us[k] += step_us[k];
++        if (st.calls % every() == 0) printRowStat(st);
++    }
++
++    pub fn deinit(p: *Profiler, gpa: std.mem.Allocator) void {
++        if (p.stats) |stats| {
++            const ev_n = every();
++            for (stats) |*st| {
++                if (st.calls > 0 and st.calls % ev_n != 0) printRowStat(st);
++            }
++            gpa.free(stats);
++            p.stats = null;
++        }
++        if (p.events) |evs| {
++            for (evs) |*ev| ev.deinit();
++            gpa.free(evs);
++            p.events = null;
++        }
++        p.count = 0;
++    }
++};
++
++/// Lightweight 2-event GPU timer for DFlash2 hold passes (`dflash_hold`), owned by `mini_dflash.Drafter`.
++pub const HoldProfiler = struct {
++    ev: ?[2]cuda.Event = null,
++    calls: [17]u64 = @splat(0),
++    rows_last: [17]usize = @splat(0),
++    us: [17]f64 = @splat(0),
++
++    fn printBucket(h: *const HoldProfiler, bi: usize) void {
++        const c = h.calls[bi];
++        if (c == 0) return;
++        const avg = h.us[bi] / @as(f64, @floatFromInt(c));
++        std.debug.print(
++            "[op-prof] dflash_hold S={d} rows={d} (n={d}) avg={d:.1}us ({d:.3}ms)\n",
++            .{ bi, h.rows_last[bi], c, avg, avg / 1000.0 },
++        );
++    }
++
++    pub fn start(h: *HoldProfiler, d: *const cuda.Driver, s: cuda.Stream) !void {
++        if (h.ev == null) {
++            var e0 = try cuda.Event.init(d, true);
++            errdefer e0.deinit();
++            const e1 = try cuda.Event.init(d, true);
++            h.ev = .{ e0, e1 };
++        }
++        try h.ev.?[0].record(s);
++    }
++
++    pub fn stop(h: *HoldProfiler, s: cuda.Stream, streams: usize, rows: usize) !void {
++        const evs = h.ev orelse return;
++        try evs[1].record(s);
++        try evs[1].synchronize();
++        const dt_us: f64 = @as(f64, try cuda.Event.elapsedMs(evs[0], evs[1])) * 1000.0;
++        const bi: usize = if (streams < 17) streams else 0;
++        h.calls[bi] += 1;
++        h.rows_last[bi] = rows;
++        h.us[bi] += dt_us;
++        if (h.calls[bi] % every() == 0) h.printBucket(bi);
++    }
++
++    pub fn deinit(h: *HoldProfiler) void {
++        const ev_n = every();
++        for (0..17) |bi| {
++            if (h.calls[bi] > 0 and h.calls[bi] % ev_n != 0) h.printBucket(bi);
++        }
++        if (h.ev) |*evs| {
++            evs[0].deinit();
++            evs[1].deinit();
++            h.ev = null;
++        }
++    }
++};
++
++test "op profiler defaults off and stays zero-allocation" {
++    var p: Profiler = .{};
++    p.deinit(std.testing.allocator);
++    var h: HoldProfiler = .{};
++    h.deinit();
++    try std.testing.expectEqual(@as(usize, 9), op_count);
++}
+diff --git a/zig/src/families/inkling2/mini_visit.zig b/zig/src/families/inkling2/mini_visit.zig
+index 54e9355..b73e00c 100644
+--- a/zig/src/families/inkling2/mini_visit.zig
++++ b/zig/src/families/inkling2/mini_visit.zig
+@@ -10,6 +10,7 @@ const bf16x = @import("mini_bf16x.zig");
+ const loop = @import("loop.zig");
+ const mm = @import("mini_model.zig");
+ const wts = @import("mini_weights.zig");
++const op_prof = @import("mini_op_prof.zig");
+ 
+ const Model = mm.Model;
+ const Kernels = mm.Kernels;
+@@ -160,17 +161,26 @@ fn kvWidth(m: *const Model) usize {
+ pub fn run(m: *Model, k: *const Kernels, s: cuda.Stream, r: *const Rows, head0: usize, heads: usize) !void {
+     const t = m.c;
+     const h: usize = t.hidden;
++    const prof: ?*op_prof.Profiler = if (op_prof.activeFor(r.prompt)) &m.prof else null;
++    if (prof) |pr| try pr.begin(m.gpa, m.d, s);
+     try ops.embed(&k.ops, s, m.s.ids, r.n, m.w.embed, m.w.embed_norm, m.s.h[0], h, t.eps);
+     if (r.prompt) if (m.vision) |vis| if (m.vision_slot) |slot| {
+         try vis.splice(&k.ops, s, slot, m.vision_p0, r.n, m.s.h[0]);
+     };
++    if (prof) |pr| try pr.mark(s, .embed_final);
+     var cur: usize = 0;
+     for (0..m.w.plan.visits.len) |v| {
+-        if (m.taps_on and !m.skip_final_taps) if (std.mem.indexOfScalar(u32, &mm.tap_visits, @intCast(v))) |tp| try m.tap(k, s, m.s.h[cur], r.n, tp);
+-        try visitOne(m, k, s, r, @intCast(v), m.s.h[cur], m.s.h[1 - cur]);
++        if (m.taps_on and !m.skip_final_taps) if (std.mem.indexOfScalar(u32, &mm.tap_visits, @intCast(v))) |tp| {
++            try m.tap(k, s, m.s.h[cur], r.n, tp);
++            if (prof) |pr| try pr.mark(s, .embed_final);
++        };
++        try visitOne(m, k, s, r, @intCast(v), m.s.h[cur], m.s.h[1 - cur], prof);
+         cur = 1 - cur;
+     }
+-    if (heads == 0 and (!m.taps_on or m.skip_final_taps)) return;
++    if (heads == 0 and (!m.taps_on or m.skip_final_taps)) {
++        if (prof) |pr| try pr.finish(r.n, r.streams, r.prompt, false);
++        return;
++    }
+     const plane = r.n * h * 2;
+     const nb = m.w.plan.final_sources - 1;
+     const tail0: usize = if (r.prompt) m.last_visit_tail0 else 0;
+@@ -180,11 +190,17 @@ pub fn run(m: *Model, k: *const Kernels, s: cuda.Stream, r: *const Rows, head0:
+     mix.norm[0] = m.w.norm;
+     try ops.mix(&k.ops, s, mix);
+     if (m.taps_on) try m.tap(k, s, m.s.xf, r.n, mm.tap_visits.len);
+-    if (heads == 0) return;
++    if (prof) |pr| try pr.mark(s, .embed_final);
++    if (heads == 0) {
++        if (prof) |pr| try pr.finish(r.n, r.streams, r.prompt, false);
++        return;
++    }
+     const v: usize = t.unpadded_vocab;
+-    if (m.lazyFor(heads)) return ops.lazyHead(&k.ops, k.lane, s, m.lazy.?, m.w.unembed, m.w.unembed_x, m.s.xf + head0 * h * 2, h, heads, m.s.logits, m.s.lane_part, t.logit_cap);
+-    // TF_INKLING2_HEAD_BF16X: the coded head, the softcap in its epilogue (the BF16 head's sums and caps, bit for bit)
+-    if (m.w.unembed_x) |ux| {
++    const is_lazy = m.lazyFor(heads);
++    if (is_lazy) {
++        try ops.lazyHead(&k.ops, k.lane, s, m.lazy.?, m.w.unembed, m.w.unembed_x, m.s.xf + head0 * h * 2, h, heads, m.s.logits, m.s.lane_part, t.logit_cap);
++    } else if (m.w.unembed_x) |ux| {
++        // TF_INKLING2_HEAD_BF16X: the coded head, the softcap in its epilogue (the BF16 head's sums and caps, bit for bit)
+         const x0 = m.s.xf + head0 * h * 2;
+         var r0: usize = 0;
+         while (r0 < heads) : (r0 += 64) {
+@@ -193,12 +209,19 @@ pub fn run(m: *Model, k: *const Kernels, s: cuda.Stream, r: *const Rows, head0:
+                 try bf16x.head(&k.ops.headx, s, ux, x0 + r0 * h * 2, h, n, m.s.logits + r0 * v * 4, t.logit_cap, .f32_and_bf16, m.head16 + r0 * v * 2);
+             } else try bf16x.head(&k.ops.headx, s, ux, x0 + r0 * h * 2, h, n, m.s.logits + r0 * v * 4, t.logit_cap, .capped, 0);
+         }
+-        return;
++    } else {
++        try k.lane.matmulOut(s, m.s.xf + head0 * h * 2, h, heads, m.w.unembed, m.s.logits, .f32, m.s.lane_part);
++        // every head row sampled (TF_INKLING2_SAMPLED_TAIL_V2): the capped rows as bf16 alone; s.logits stays uncapped
++        if (m.head16 != 0) {
++            try ops.softcapBf16(&k.ops, s, m.s.logits, heads * v, t.logit_cap, m.head16);
++        } else {
++            try ops.softcap(&k.ops, s, m.s.logits, heads * v, t.logit_cap);
++        }
++    }
++    if (prof) |pr| {
++        try pr.mark(s, .lm_head_bf16x);
++        try pr.finish(r.n, r.streams, r.prompt, is_lazy);
+     }
+-    try k.lane.matmulOut(s, m.s.xf + head0 * h * 2, h, heads, m.w.unembed, m.s.logits, .f32, m.s.lane_part);
+-    // every head row sampled (TF_INKLING2_SAMPLED_TAIL_V2): the capped rows as bf16 alone; s.logits stays uncapped
+-    if (m.head16 != 0) return ops.softcapBf16(&k.ops, s, m.s.logits, heads * v, t.logit_cap, m.head16);
+-    try ops.softcap(&k.ops, s, m.s.logits, heads * v, t.logit_cap);
+ }
+ 
+ /// The input projections' outputs: the scratch buffers, or a one-row forward's parts of the fused output.
+@@ -489,7 +512,7 @@ fn conv(m: *Model, k: *const Kernels, s: cuda.Stream, r: *const Rows, v: u32, si
+     try ops.conv(&k.ops, s, c, r.streams);
+ }
+ 
+-fn visitOne(m: *Model, k: *const Kernels, s: cuda.Stream, r: *const Rows, v: u32, hin: u64, hout: u64) !void {
++fn visitOne(m: *Model, k: *const Kernels, s: cuda.Stream, r: *const Rows, v: u32, hin: u64, hout: u64, prof: ?*op_prof.Profiler) !void {
+     const t = m.c;
+     const p = &m.w.plan;
+     const step = p.visits.steps[v];
+@@ -505,12 +528,14 @@ fn visitOne(m: *Model, k: *const Kernels, s: cuda.Stream, r: *const Rows, v: u32
+     if (p.restarts(v)) {
+         try restart(m, s, r, hin);
+         if (batchedMessages(r)) try messagesAll(m, k, s, r);
++        if (prof) |pr| try pr.mark(s, .o_proj_loop);
+     }
+     // the attention's inputs: layer 0 norms the embedding; later layers mix blocks; core passes after the first gate
+     const msg_at = if (batchedMessages(r)) m.s.msg_all + @as(u64, p.coreIndex(v)) * 4 * n * t.hidden * 4 else m.s.msg;
+     if (msgs) {
+         if (!batchedMessages(r)) try messages(m, k, s, r, p.coreIndex(v));
+         try gated(m, k, s, r, spec.blocks_in, hin, false, L.attn_query, spec.attn_queries, L.controllers.?[0..3], .{ 0, 1, 2 }, a.norms, m.s.xin, msg_at);
++        if (prof) |pr| try pr.mark(s, .o_proj_loop);
+     } else {
+         var mix: ops.MixArgs = .{ .partial = hin, .query = if (i == 0) 0 else L.attn_query, .out = m.s.xin, .n_blocks = @intCast(if (i == 0) 0 else spec.blocks_in), .partial_bf16 = 1, .nq = if (i == 0) 1 else spec.attn_queries, .rows = @intCast(n), .c = @intCast(h), .eps = t.eps };
+         for (0..spec.blocks_in) |j| mix.blocks[j] = m.s.blocks + j * plane * 2;
+@@ -536,14 +561,17 @@ fn visitOne(m: *Model, k: *const Kernels, s: cuda.Stream, r: *const Rows, v: u32
+                 try ops.rowdotTc(&k.ops, s, x, w, m.s.dyn[side], m.w.ones, n, taps, h, taps, .scaled);
+             } else try k.dense.rowsScaled(s, x, h, w, m.w.ones, m.s.dyn[side], taps, n, taps, h);
+         }
++        if (prof) |pr| try pr.mark(s, .norm_qkv);
+         for ([_]Site{ .k, .v }, [_]u64{ o.k, o.v }, [_]u64{ m.s.kc, m.s.vc }, [_]u64{ a.k_conv, a.v_conv }, 0..) |site, x, out, w, side| {
+             try conv(m, k, s, r, v, site, .{ .x = x, .state = 0, .w = w, .dyn = m.s.dyn[side], .out = out, .x_bf16 = 1, .heads = @intCast(kvh), .c = @intCast(kvw), .rows = 0, .mode = 0 });
+         }
++        if (prof) |pr| try pr.mark(s, .conv);
+         const l = m.full;
+         const all_rows: attn.Rows = .{ .rows = @intCast(n), .heads = t.local.q, .kv_heads = t.local.kv, .pos = m.s.pos, .seg_of = m.s.seg_of, .segs = m.s.segs[1], .tiles = m.s.tiles, .n_tiles = r.n_tiles, .last_pos = r.last_pos, .streams = @intCast(r.streams) };
+         const cache: attn.Cache = .{ .k = m.kv[0][v], .v = m.kv[1][v], .ks = m.kvs[0][v], .vs = m.kvs[1][v] };
+         const prep_cfg: attn.Prep = .{ .qk_clip = t.qk_clip, .rel_clip = t.rel_clip, .floor = @floatFromInt(t.log_floor), .alpha = t.log_alpha, .eps = t.eps };
+         try attn.prepKvOnly(&k.attn, s, all_rows, l, prep_cfg, m.s.kc, m.s.vc, cache);
++        if (prof) |pr| try pr.mark(s, .attn_full);
+         // Tail slice [tail0, n): Q/rel/gate/sink, global attention, wo, attn_conv, mlp_mix, MoE, mlp_conv.
+         const xq_tail = xq + tail0 * h * 2;
+         if (tn > 1 and fusedRows()) {
+@@ -564,19 +592,26 @@ fn visitOne(m: *Model, k: *const Kernels, s: cuda.Stream, r: *const Rows, v: u32
+             try proj(m, k, s, a.gate, xq_tail, o.gate, tn);
+             try proj(m, k, s, a.sink, xq_tail, o.sink, tn);
+         }
++        if (prof) |pr| try pr.mark(s, .norm_qkv);
+         const tr = try Rows.stageTail(m, s, r.prompt_slot, r.prompt_p0 + tail0, tn);
+         const tail_rows: attn.Rows = .{ .rows = @intCast(tn), .heads = t.local.q, .kv_heads = t.local.kv, .pos = m.s.pos, .seg_of = m.s.seg_of, .segs = m.s.segs[1], .tiles = m.s.tiles, .n_tiles = tr.n_tiles, .last_pos = tr.last_pos, .streams = 1, .off = tr.globalOff(m), .prompt = true, .pad = m.fullPad() };
+         try attn.prepQOnly(&k.attn, s, tail_rows, l, prep_cfg, o.q, o.rel, .{ a.q_scale, a.rel_scale }, m.s.qp, m.s.relp, cache);
+         const stride = attn.slotsFor(l, m.context);
+         try attendGlobal(m, k, s, tail_rows, l, stride, cache, a.rel_proj, o.sink, o.gate, r.prompt_slot, r.prompt_p0 + tail0);
++        if (prof) |pr| try pr.mark(s, .attn_full);
+         try proj(m, k, s, a.wo, m.s.att, m.s.o, tn);
++        if (prof) |pr| try pr.mark(s, .o_proj_loop);
+         try conv(m, k, s, &tr, v, .attn, .{ .x = m.s.o, .state = 0, .w = L.attn_conv, .base = hin + tail0 * h * 2, .resid = m.s.h32, .x_bf16 = 1, .c = @intCast(h), .rows = 0, .mode = 1 });
++        if (prof) |pr| try pr.mark(s, .conv);
+         var mix_m: ops.MixArgs = .{ .partial = m.s.h32, .query = L.mlp_query, .out = m.s.xm, .n_blocks = @intCast(spec.blocks_in), .partial_bf16 = 0, .nq = 1, .rows = @intCast(tn), .c = @intCast(h), .eps = t.eps };
+         for (0..spec.blocks_in) |j| mix_m.blocks[j] = m.s.blocks + j * plane * 2 + tail0 * h * 2;
+         mix_m.norm[0] = L.mlp_norm;
+         try ops.mix(&k.ops, s, mix_m);
++        if (prof) |pr| try pr.mark(s, .norm_qkv);
+         try moe(m, k, s, &tr, L);
++        if (prof) |pr| try pr.mark(s, .moe_route_gemm);
+         try conv(m, k, s, &tr, v, .mlp, .{ .x = m.s.moe, .state = 0, .w = L.mlp_conv, .resid = m.s.h32, .out = hout + tail0 * h * 2, .x_bf16 = 1, .c = @intCast(h), .rows = 0, .mode = 2 });
++        if (prof) |pr| try pr.mark(s, .conv);
+         return;
+     }
+     // one row: the fused product (q, gate, rel, sink and k, v when they share the input), its parts read in place
+@@ -649,6 +684,7 @@ fn visitOne(m: *Model, k: *const Kernels, s: cuda.Stream, r: *const Rows, v: u32
+     const cc = if (global) [4]u64{ m.kv[0][v], m.kv[1][v], m.kvs[0][v], m.kvs[1][v] } else m.slideCache(r.prompt, v);
+     const cache: attn.Cache = .{ .k = cc[0], .v = cc[1], .ks = cc[2], .vs = cc[3] };
+     const prep: attn.Prep = .{ .qk_clip = t.qk_clip, .rel_clip = t.rel_clip, .floor = @floatFromInt(t.log_floor), .alpha = t.log_alpha, .eps = t.eps };
++    if (prof) |pr| try pr.mark(s, .norm_qkv);
+     if (!r.prompt and decodeKvConvPrepOn()) {
+         try attn.prepConv(&k.attn, s, rows, l, prep, .{ o.q, o.k, o.v, o.rel }, .{ a.q_scale, a.rel_scale }, m.s.qp, m.s.relp, cache, .{
+             .conv_segs = m.s.conv_segs,
+@@ -662,10 +698,12 @@ fn visitOne(m: *Model, k: *const Kernels, s: cuda.Stream, r: *const Rows, v: u32
+             .k_hist = if (m.hist_on) m.hist[v][@intFromEnum(Site.k)] else 0,
+             .v_hist = if (m.hist_on) m.hist[v][@intFromEnum(Site.v)] else 0,
+         });
++        if (prof) |pr| try pr.mark(s, .conv);
+     } else {
+         for ([_]Site{ .k, .v }, [_]u64{ o.k, o.v }, [_]u64{ m.s.kc, m.s.vc }, [_]u64{ a.k_conv, a.v_conv }, 0..) |site, x, out, w, side| {
+             try conv(m, k, s, r, v, site, .{ .x = x, .state = 0, .w = w, .dyn = if (global) m.s.dyn[side] else 0, .out = out, .x_bf16 = 1, .heads = @intCast(kvh), .c = @intCast(kvw), .rows = 0, .mode = 0 });
+         }
++        if (prof) |pr| try pr.mark(s, .conv);
+         try attn.prep(&k.attn, s, rows, l, prep, .{ o.q, m.s.kc, m.s.vc, o.rel }, .{ a.q_scale, a.rel_scale }, m.s.qp, m.s.relp, cache);
+     }
+     const stride = attn.slotsFor(l, m.context);
+@@ -673,23 +711,30 @@ fn visitOne(m: *Model, k: *const Kernels, s: cuda.Stream, r: *const Rows, v: u32
+         try attendGlobal(m, k, s, rows, l, stride, cache, a.rel_proj, o.sink, o.gate, r.prompt_slot, r.prompt_p0)
+     else
+         try attn.attendRel(&k.attn, s, rows, l, stride, m.s.entries, m.s.qp, cache, m.s.relp, a.rel_proj, m.s.tab, m.s.part_o, m.s.part_ml, o.sink, o.gate, m.s.att);
++    if (prof) |pr| try pr.mark(s, if (global) .attn_full else .attn_sliding);
+     try projPrompt(m, k, s, r.prompt, a.wo, m.s.att, m.s.o, n);
++    if (prof) |pr| try pr.mark(s, .o_proj_loop);
+     // the attention conv into the fp32 residual: a block boundary keeps only the attention output as the partial
+     try conv(m, k, s, r, v, .attn, .{ .x = m.s.o, .state = 0, .w = L.attn_conv, .base = if (spec.boundary) 0 else hin, .resid = m.s.h32, .x_bf16 = 1, .c = @intCast(h), .rows = 0, .mode = 1 });
++    if (prof) |pr| try pr.mark(s, .conv);
+     if (spec.boundary and !p.restarts(v)) try m.copy(s, m.s.blocks + @as(usize, i / t.block) * plane * 2, hin, plane * 2);
+     const nb = spec.blocks_in + @intFromBool(spec.boundary);
+     if (msgs) {
+         const mn = [3]u64{ L.mlp_norm, L.mlp_norm, L.mlp_norm };
+         try gated(m, k, s, r, nb, m.s.h32, true, L.mlp_query, 1, L.controllers.?[3..4], .{ 3, 3, 3 }, mn, m.s.xm, msg_at);
++        if (prof) |pr| try pr.mark(s, .o_proj_loop);
+     } else {
+         var mix: ops.MixArgs = .{ .partial = m.s.h32, .query = L.mlp_query, .out = m.s.xm, .n_blocks = @intCast(nb), .partial_bf16 = 0, .nq = 1, .rows = @intCast(n), .c = @intCast(h), .eps = t.eps };
+         for (0..nb) |j| mix.blocks[j] = m.s.blocks + j * plane * 2;
+         mix.norm[0] = L.mlp_norm;
+         try ops.mix(&k.ops, s, mix);
++        if (prof) |pr| try pr.mark(s, .norm_qkv);
+     }
+     try moe(m, k, s, r, L);
++    if (prof) |pr| try pr.mark(s, .moe_route_gemm);
+     // the MLP conv: the next visit's state is bf16(h32 + bf16(conv(moe)))
+     try conv(m, k, s, r, v, .mlp, .{ .x = m.s.moe, .state = 0, .w = L.mlp_conv, .resid = m.s.h32, .out = hout, .x_bf16 = 1, .c = @intCast(h), .rows = 0, .mode = 2 });
++    if (prof) |pr| try pr.mark(s, .conv);
+ }
+ 
+ /// The router's picks over sigmoid scores, the routed experts as stored (core experts), their weighted sum in bf16.

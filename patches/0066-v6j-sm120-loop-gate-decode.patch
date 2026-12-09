@@ -1,0 +1,301 @@
+diff --git a/zig/kernels/cuda/inkling2/loop.cu b/zig/kernels/cuda/inkling2/loop.cu
+index 2a3fc9d..e44d1af 100644
+--- a/zig/kernels/cuda/inkling2/loop.cu
++++ b/zig/kernels/cuda/inkling2/loop.cu
+@@ -702,3 +702,175 @@ extern "C" __global__ void __launch_bounds__(kThreads, 1) tf_ink2_loop_gate_tc_r
+     if (ms.n == 2) gateTc<2>(a, gi, ms, sm);
+     else gateTc<-1>(a, gi, ms, sm);
+ }
++
++// ---- SM120 decode-width gates (TF_INKLING2_LOOP_V2, default ON when sms >= 96; bitwise identical to gate_down / gate_lin). ----
++// gate_down_v2: 1 warp (32 threads) per (row tile of RT rows, rank r, gate g), staging 256-bf16 chunks via coalesced
++// 16-byte uint4 loads into padded [8][33] float smem (zero bank conflicts on write and read) and accumulating i = lane + 32*c
++// in the exact ascending order and warpSum XOR tree of tf_ink2_loop_gate_down.
++template <int RT>
++__device__ __forceinline__ void gateDownV2(const LoopGateArgs& a, const uint16_t* xs) {
++    __shared__ float sx[8][33];
++    __shared__ float sw[8][33];
++    const int lane = threadIdx.x;
++    const int row0 = static_cast<int>(blockIdx.x) * RT;
++    const int r = static_cast<int>(blockIdx.y);
++    const int g = static_cast<int>(blockIdx.z);
++    const int H2 = 2 * a.H;
++    const int nr = min(RT, a.rows - row0);
++    if (nr <= 0 || r >= a.rank) return;
++    const uint16_t* wr = a.down_w[g] + static_cast<size_t>(r) * H2;
++    const uint16_t* x0 = xs + (static_cast<size_t>(g) * a.rows + row0) * H2;
++    const int srow = lane >> 2;
++    const int scol = (lane & 3) * 8;
++    float acc[RT];
++#pragma unroll
++    for (int j = 0; j < RT; ++j) acc[j] = 0.0f;
++    for (int c0 = 0; c0 < H2; c0 += 256) {
++        const uint4 wv = *reinterpret_cast<const uint4*>(wr + c0 + lane * 8);
++        const uint32_t wu[4] = {wv.x, wv.y, wv.z, wv.w};
++#pragma unroll
++        for (int p = 0; p < 4; ++p) {
++            sw[srow][scol + 2 * p] = __uint_as_float(wu[p] << 16);
++            sw[srow][scol + 2 * p + 1] = __uint_as_float(wu[p] & 0xFFFF0000u);
++        }
++        if constexpr (RT == 1) {
++            const uint4 xv = *reinterpret_cast<const uint4*>(x0 + c0 + lane * 8);
++            const uint32_t xu[4] = {xv.x, xv.y, xv.z, xv.w};
++#pragma unroll
++            for (int p = 0; p < 4; ++p) {
++                sx[srow][scol + 2 * p] = __uint_as_float(xu[p] << 16);
++                sx[srow][scol + 2 * p + 1] = __uint_as_float(xu[p] & 0xFFFF0000u);
++            }
++            __syncwarp();
++#pragma unroll
++            for (int c = 0; c < 8; ++c) acc[0] = fmaf(sw[c][lane], sx[c][lane], acc[0]);
++            __syncwarp();
++        } else {
++#pragma unroll
++            for (int j = 0; j < RT; ++j) {
++                if (j < nr) {
++                    const uint4 xv = *reinterpret_cast<const uint4*>(x0 + static_cast<size_t>(j) * H2 + c0 + lane * 8);
++                    const uint32_t xu[4] = {xv.x, xv.y, xv.z, xv.w};
++#pragma unroll
++                    for (int p = 0; p < 4; ++p) {
++                        sx[srow][scol + 2 * p] = __uint_as_float(xu[p] << 16);
++                        sx[srow][scol + 2 * p + 1] = __uint_as_float(xu[p] & 0xFFFF0000u);
++                    }
++                    __syncwarp();
++#pragma unroll
++                    for (int c = 0; c < 8; ++c) acc[j] = fmaf(sw[c][lane], sx[c][lane], acc[j]);
++                    __syncwarp();
++                }
++            }
++        }
++    }
++#pragma unroll
++    for (int j = 0; j < RT; ++j) {
++        const float v = warpSum(acc[j]);
++        if (lane == 0 && j < nr) a.down[(static_cast<size_t>(g) * a.rows + row0 + j) * a.rank + r] = tobf(v);
++    }
++}
++
++extern "C" __global__ void __launch_bounds__(32) tf_ink2_loop_gate_down_v2_r1(const LoopGateArgs a, const uint16_t* xs) {
++    gateDownV2<1>(a, xs);
++}
++
++extern "C" __global__ void __launch_bounds__(32) tf_ink2_loop_gate_down_v2_r4(const LoopGateArgs a, const uint16_t* xs) {
++    gateDownV2<4>(a, xs);
++}
++
++// gate_lin_32: 1 warp (32 threads) per (row tile of RT rows, gate g, 32 output columns), staging 32 forget then 32 gain
++// rows via coalesced 16-byte uint4 loads (4 rows x 128B per step) into padded [32][33] uint32 smem (zero bank conflicts),
++// accumulating r = 0..63 in exact ascending order as tf_ink2_loop_gate_lin (rank == 64, H % 32 == 0).
++constexpr int kLin32 = 32;
++template <int RT>
++__device__ __forceinline__ void gateLin32(const LoopGateArgs& a) {
++    __shared__ float dn[RT][kLRank];
++    __shared__ uint32_t sw[kLin32][kLRank / 2 + 1];
++    const int lane = threadIdx.x;
++    const int row0 = static_cast<int>(blockIdx.x) * RT;
++    const int g = static_cast<int>(blockIdx.y);
++    const int i0 = static_cast<int>(blockIdx.z) * kLin32;
++    const int H = a.H;
++    const int nr = min(RT, a.rows - row0);
++    if (nr <= 0) return;
++    const uint16_t* dsrc = a.down + (static_cast<size_t>(g) * a.rows + row0) * kLRank;
++#pragma unroll
++    for (int j = 0; j < RT; ++j) {
++        if (j < nr) {
++            dn[j][lane] = bf(dsrc[static_cast<size_t>(j) * kLRank + lane]);
++            dn[j][lane + 32] = bf(dsrc[static_cast<size_t>(j) * kLRank + lane + 32]);
++        }
++    }
++    const int wrow = lane >> 3;
++    const int wv = lane & 7;
++    const int wcol = wv * 4;
++    const uint16_t* wf_base = a.forget[g] + static_cast<size_t>(i0) * kLRank;
++    const uint16_t* wg_base = a.gain[g] + static_cast<size_t>(i0) * kLRank;
++    float fv[RT], gv[RT];
++#pragma unroll
++    for (int j = 0; j < RT; ++j) { fv[j] = 0.0f; gv[j] = 0.0f; }
++#pragma unroll
++    for (int c0 = 0; c0 < kLin32; c0 += 4) {
++        const uint4 u = *reinterpret_cast<const uint4*>(wf_base + static_cast<size_t>(c0 + wrow) * kLRank + wv * 8);
++        sw[c0 + wrow][wcol] = u.x;
++        sw[c0 + wrow][wcol + 1] = u.y;
++        sw[c0 + wrow][wcol + 2] = u.z;
++        sw[c0 + wrow][wcol + 3] = u.w;
++    }
++    __syncwarp();
++#pragma unroll
++    for (int j = 0; j < RT; ++j) {
++        if (j < nr) {
++            float f = 0.0f;
++#pragma unroll
++            for (int p = 0; p < kLRank / 2; ++p) {
++                const uint32_t w = sw[lane][p];
++                f = fmaf(__uint_as_float(w << 16), dn[j][2 * p], f);
++                f = fmaf(__uint_as_float(w & 0xFFFF0000u), dn[j][2 * p + 1], f);
++            }
++            fv[j] = f;
++        }
++    }
++    __syncwarp();
++#pragma unroll
++    for (int c0 = 0; c0 < kLin32; c0 += 4) {
++        const uint4 u = *reinterpret_cast<const uint4*>(wg_base + static_cast<size_t>(c0 + wrow) * kLRank + wv * 8);
++        sw[c0 + wrow][wcol] = u.x;
++        sw[c0 + wrow][wcol + 1] = u.y;
++        sw[c0 + wrow][wcol + 2] = u.z;
++        sw[c0 + wrow][wcol + 3] = u.w;
++    }
++    __syncwarp();
++#pragma unroll
++    for (int j = 0; j < RT; ++j) {
++        if (j < nr) {
++            float gn = 0.0f;
++#pragma unroll
++            for (int p = 0; p < kLRank / 2; ++p) {
++                const uint32_t w = sw[lane][p];
++                gn = fmaf(__uint_as_float(w << 16), dn[j][2 * p], gn);
++                gn = fmaf(__uint_as_float(w & 0xFFFF0000u), dn[j][2 * p + 1], gn);
++            }
++            gv[j] = gn;
++        }
++    }
++    const int i = i0 + lane;
++#pragma unroll
++    for (int j = 0; j < RT; ++j) {
++        if (j < nr) {
++            const size_t row = static_cast<size_t>(row0 + j);
++            const float hv = a.h[g][row * H + i];
++            const float mv = a.msg[a.slot[g] * a.msg_stride + row * H + i];
++            a.ys[(static_cast<size_t>(g) * a.rows + row) * H + i] = (1.0f - tanhf(fv[j])) * hv + tanhf(gv[j]) * mv;
++        }
++    }
++}
++
++extern "C" __global__ void __launch_bounds__(kLin32) tf_ink2_loop_gate_lin_32_r1(const LoopGateArgs a) {
++    gateLin32<1>(a);
++}
++
++extern "C" __global__ void __launch_bounds__(kLin32) tf_ink2_loop_gate_lin_32_r4(const LoopGateArgs a) {
++    gateLin32<4>(a);
++}
+diff --git a/zig/src/families/inkling2/loop.zig b/zig/src/families/inkling2/loop.zig
+index d2c27e1..38bb5b7 100644
+--- a/zig/src/families/inkling2/loop.zig
++++ b/zig/src/families/inkling2/loop.zig
+@@ -77,12 +77,18 @@ pub const Kernels = struct {
+     gate_down_inv: cuda.Function,
+     gate_lin_rows_g: cuda.Function,
+     gate_tc: cuda.Function,
++    gate_down_v2_r1: cuda.Function,
++    gate_down_v2_r4: cuda.Function,
++    gate_lin_32_r1: cuda.Function,
++    gate_lin_32_r4: cuda.Function,
+     tiled: bool,
++    decode_v2: bool,
+ 
+     pub fn load(d: *const cuda.Driver) !Kernels {
+         if (!cuda.kernels.available) return error.BuiltWithoutKernels;
+         var mod = try cuda.Module.load(d, cuda.kernels.inkling2_loop);
+         errdefer mod.unload();
++        const sms = deviceSms(d);
+         return .{
+             .mod = mod,
+             .mix = try mod.function("tf_ink2_loop_mix"),
+@@ -98,7 +104,12 @@ pub const Kernels = struct {
+             .gate_down_inv = try mod.function("tf_ink2_loop_gate_down_inv"),
+             .gate_lin_rows_g = try mod.function("tf_ink2_loop_gate_lin_rows_g"),
+             .gate_tc = try mod.function(if (if (std.c.getenv("TF_INKLING2_LOOP_TC_R1")) |e| e[0] != '0' else true) "tf_ink2_loop_gate_tc_r1" else "tf_ink2_loop_gate_tc"),
++            .gate_down_v2_r1 = try mod.function("tf_ink2_loop_gate_down_v2_r1"),
++            .gate_down_v2_r4 = try mod.function("tf_ink2_loop_gate_down_v2_r4"),
++            .gate_lin_32_r1 = try mod.function("tf_ink2_loop_gate_lin_32_r1"),
++            .gate_lin_32_r4 = try mod.function("tf_ink2_loop_gate_lin_32_r4"),
+             .tiled = tiledOn(),
++            .decode_v2 = decodeV2On(sms),
+         };
+     }
+ 
+@@ -114,9 +125,31 @@ fn tiledOn() bool {
+     return v[0] != '0';
+ }
+ 
++fn deviceSms(d: *const cuda.Driver) u32 {
++    var dev: cuda.abi.Device = 0;
++    var sms: c_int = 0;
++    if (d.api.cuCtxGetDevice(&dev) != cuda.abi.success) return 0;
++    if (d.api.cuDeviceGetAttribute(&sms, .multiprocessor_count, dev) != cuda.abi.success or sms <= 0) return 0;
++    return @intCast(sms);
++}
++
++/// TF_INKLING2_LOOP_V2=0: disable SM120 1-warp decode gate_down_v2 & 32-col gate_lin_32 (default ON when sms >= 96).
++fn decodeV2On(sms: u32) bool {
++    return decodeV2For(if (std.c.getenv("TF_INKLING2_LOOP_V2")) |v| std.mem.span(v) else null, sms);
++}
++
++pub fn decodeV2For(value: ?[]const u8, sms: u32) bool {
++    if (value) |v| return v.len > 0 and v[0] != '0';
++    return sms >= 96;
++}
++
+ const down_rows = 8; // loop.cu kDR
+ const down_ranks = 8 * 8; // kWarps * kDK
+ const lin_rows = 64; // loop.cu kLR
++const lin32_threads = 32; // loop.cu kLin32
++const decode_v2_max_rows = 64;
++const decode_v2_r1_max_rows = 8;
++const decode_v2_r4_tile = 4;
+ /// Rows from which gate_down's norms are formed once per row (a prep pass) and its weights reused over row tiles.
+ const tiled_down_min_rows = 16;
+ 
+@@ -295,7 +328,21 @@ fn gatesWith(k: *const Kernels, tiled: bool, s: cuda.Stream, a: GateArgs, n: usi
+     // spread over the GPU: rank rows 8 a block, outputs 128 a block; the norm a block a row and gate
+     const rows: u32 = @intCast(a.rows);
+     const rank: u32 = @intCast(a.rank);
+-    if (tiled and rows >= tiled_down_min_rows and @as(u32, @intCast(2 * a.h_dim)) % 256 == 0) {
++    const use_v2 = tiled and !prefill and k.decode_v2 and rows <= decode_v2_max_rows;
++    if (use_v2 and @as(u32, @intCast(2 * a.h_dim)) % 256 == 0) {
++        // SM120 decode path: gate_prep computes each row norm once into ys, then 1 warp per rank saturates all SMs.
++        var pa: cuda.Args = .{};
++        pa.add(a);
++        pa.add(a.ys);
++        try cuda.launch.launch(k.gate_prep, .{ .grid = grid, .block = .{ .x = threads } }, s, &pa);
++        if (rows <= decode_v2_r1_max_rows) {
++            const dg: cuda.Dim3 = .{ .x = rows, .y = rank, .z = grid.y };
++            try cuda.launch.launch(k.gate_down_v2_r1, .{ .grid = dg, .block = .{ .x = 32 } }, s, &pa);
++        } else {
++            const dg: cuda.Dim3 = .{ .x = std.math.divCeil(u32, rows, decode_v2_r4_tile) catch unreachable, .y = rank, .z = grid.y };
++            try cuda.launch.launch(k.gate_down_v2_r4, .{ .grid = dg, .block = .{ .x = 32 } }, s, &pa);
++        }
++    } else if (tiled and rows >= tiled_down_min_rows and @as(u32, @intCast(2 * a.h_dim)) % 256 == 0) {
+         // xs (bf16 [gates][rows][2H]) borrows ys, which gate_lin writes only after gate_down has read it.
+         // Only prompt rank-64 gates have one rank CTA per row tile, so the fused norm is computed once.
+         const fused = prefill and rank == 64 and h % 8 == 0;
+@@ -309,7 +356,15 @@ fn gatesWith(k: *const Kernels, tiled: bool, s: cuda.Stream, a: GateArgs, n: usi
+         const down: cuda.Dim3 = .{ .x = grid.x, .y = grid.y, .z = @intCast(std.math.divCeil(i32, a.rank, threads / 32) catch unreachable) };
+         try cuda.launch.launch(k.gate_down, .{ .grid = down, .block = .{ .x = threads }, .shared = 2 * h * 4 }, s, &args);
+     }
+-    if (tiled and rank == 64 and @as(u32, @intCast(a.h_dim)) % 8 == 0) {
++    if (use_v2 and rank == 64 and h % lin32_threads == 0) {
++        if (rows <= decode_v2_r1_max_rows) {
++            const lin: cuda.Dim3 = .{ .x = rows, .y = grid.y, .z = h / lin32_threads };
++            try cuda.launch.launch(k.gate_lin_32_r1, .{ .grid = lin, .block = .{ .x = lin32_threads } }, s, &args);
++        } else {
++            const lin: cuda.Dim3 = .{ .x = std.math.divCeil(u32, rows, decode_v2_r4_tile) catch unreachable, .y = grid.y, .z = h / lin32_threads };
++            try cuda.launch.launch(k.gate_lin_32_r4, .{ .grid = lin, .block = .{ .x = lin32_threads } }, s, &args);
++        }
++    } else if (tiled and rank == 64 and @as(u32, @intCast(a.h_dim)) % 8 == 0) {
+         const lin: cuda.Dim3 = .{ .x = std.math.divCeil(u32, rows, lin_rows) catch unreachable, .y = grid.y, .z = std.math.divCeil(u32, h, lin_threads) catch unreachable };
+         try cuda.launch.launch(k.gate_lin_rows, .{ .grid = lin, .block = .{ .x = lin_threads } }, s, &args);
+     } else {
+@@ -342,3 +397,12 @@ test "loop: shapes past the kernels' arrays are refused by name" {
+     wide.rank = 129;
+     try std.testing.expectError(error.Inkling2LoopShape, gateFits(wide, 1));
+ }
++
++test "loop: SM120 decode v2 auto-enables on sms >= 96 and honors TF_INKLING2_LOOP_V2" {
++    try std.testing.expect(!decodeV2For(null, 48));
++    try std.testing.expect(decodeV2For(null, 96));
++    try std.testing.expect(decodeV2For(null, 170));
++    try std.testing.expect(decodeV2For(null, 188));
++    try std.testing.expect(!decodeV2For("0", 170));
++    try std.testing.expect(decodeV2For("1", 48));
++}

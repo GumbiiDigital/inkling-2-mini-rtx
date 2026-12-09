@@ -1,0 +1,773 @@
+diff --git a/zig/kernels/cuda/inkling2/attention.cu b/zig/kernels/cuda/inkling2/attention.cu
+index cd1c879..793d76e 100644
+--- a/zig/kernels/cuda/inkling2/attention.cu
++++ b/zig/kernels/cuda/inkling2/attention.cu
+@@ -285,6 +285,171 @@ __device__ __forceinline__ void prepConvRow(const uint16_t* __restrict__ q_raw,
+     }
+ }
+ 
++// Vectorized + hoisted-weight fused decode K/V 4-tap conv + Q/rel/K/V prep (TF_INKLING2_CONV_V2):
++// Uses coalesced uint2/uint4/float4 loads and stores and hoists all static conv tap weights out of the per-row loop,
++// keeping the exact same __fadd_rn / __fmul_rn / __fdiv_rn / clip / rsqrtf / FP8 rounding as prepConvRow.
++template <bool KV8>
++__device__ __forceinline__ void prepConvRowV2(const uint16_t* __restrict__ q_raw, const uint16_t* __restrict__ k_raw,
++                                              const uint16_t* __restrict__ v_raw, const uint16_t* __restrict__ rel_raw,
++                                              const uint16_t* __restrict__ q_scale, const uint16_t* __restrict__ rel_scale,
++                                              const int* __restrict__ rpos, const int* __restrict__ rseg,
++                                              const Seg* __restrict__ segs, uint16_t* __restrict__ q_out,
++                                              uint16_t* __restrict__ rel_out, uint16_t* __restrict__ kc,
++                                              uint16_t* __restrict__ vc, int heads, int kv_heads, int ring, int global,
++                                              float qk_clip, float rel_clip, float floor_pos, float alpha, float eps,
++                                              float* __restrict__ ksc, float* __restrict__ vsc,
++                                              const int4* __restrict__ conv_segs, int n_streams,
++                                              float* __restrict__ k_state, float* __restrict__ v_state,
++                                              const uint16_t* __restrict__ k_w, const uint16_t* __restrict__ v_w,
++                                              const float* __restrict__ k_dyn, const float* __restrict__ v_dyn,
++                                              float* __restrict__ k_hist, float* __restrict__ v_hist) {
++    const int y = blockIdx.y, lane = threadIdx.x;
++    if (y < heads) {
++        const int row = blockIdx.x;
++        const int pos = rpos[row];
++        const float tau = global ? 1.0f + alpha * logf(fmaxf(static_cast<float>(pos + 1) / floor_pos, 1.0f)) : 1.0f;
++        const uint2 qv = reinterpret_cast<const uint2*>(q_raw + (static_cast<size_t>(row) * heads + y) * kDim)[lane];
++        const uint2 sv = reinterpret_cast<const uint2*>(q_scale + y * kDim)[lane];
++        float x[4];
++        x[0] = bf(static_cast<uint16_t>(qv.x & 0xFFFFu)) * bf(static_cast<uint16_t>(sv.x & 0xFFFFu));
++        x[1] = bf(static_cast<uint16_t>(qv.x >> 16)) * bf(static_cast<uint16_t>(sv.x >> 16));
++        x[2] = bf(static_cast<uint16_t>(qv.y & 0xFFFFu)) * bf(static_cast<uint16_t>(sv.y & 0xFFFFu));
++        x[3] = bf(static_cast<uint16_t>(qv.y >> 16)) * bf(static_cast<uint16_t>(sv.y >> 16));
++        clip(x, qk_clip);
++        uint16_t o[4];
++#pragma unroll
++        for (int i = 0; i < 4; ++i) o[i] = global ? tobf(bf(tobf(x[i])) * tau) : tobf(x[i]);
++        reinterpret_cast<uint2*>(q_out + (static_cast<size_t>(row) * heads + y) * kDim)[lane] =
++            make_uint2(static_cast<uint32_t>(o[0]) | (static_cast<uint32_t>(o[1]) << 16),
++                       static_cast<uint32_t>(o[2]) | (static_cast<uint32_t>(o[3]) << 16));
++        float r = lane < kRel ? bf(rel_raw[(static_cast<size_t>(row) * heads + y) * kRel + lane]) *
++                                    bf(rel_scale[y * kRel + lane])
++                              : 0.0f;
++        const float norm = sqrtf(warpSum(r * r));
++        r *= fminf(rel_clip / (norm + 1e-6f), 1.0f);
++        if (lane < kRel) {
++            const uint16_t v = global ? tobf(bf(tobf(r)) * tau) : tobf(r);
++            rel_out[(static_cast<size_t>(row) * heads + y) * kRel + lane] = v;
++        }
++        return;
++    }
++    if (blockIdx.x >= n_streams) return;
++    const bool key = y < heads + kv_heads;
++    const int h = key ? y - heads : y - heads - kv_heads;
++    const int4 sg = conv_segs[blockIdx.x];
++    if (sg.y <= 0) return;
++    const int C = kv_heads * kDim;
++    const int c0 = h * kDim + lane * 4;
++    float* st = (key ? k_state : v_state) + static_cast<size_t>(sg.z) * 3 * C;
++    const uint16_t* w = key ? k_w : v_w;
++    const float* dyn = key ? k_dyn : v_dyn;
++    float* hist = key ? k_hist : v_hist;
++    const uint16_t* raw = key ? k_raw : v_raw;
++    const float4 s0 = *reinterpret_cast<const float4*>(st + c0);
++    const float4 s1 = *reinterpret_cast<const float4*>(st + C + c0);
++    const float4 s2 = *reinterpret_cast<const float4*>(st + 2 * C + c0);
++    float h0[4] = {s0.x, s0.y, s0.z, s0.w};
++    float h1[4] = {s1.x, s1.y, s1.z, s1.w};
++    float h2[4] = {s2.x, s2.y, s2.z, s2.w};
++    float ws[4][4];
++    if (dyn) {
++#pragma unroll
++        for (int k = 0; k < 4; ++k) {
++            const uint2 wu = *reinterpret_cast<const uint2*>(w + static_cast<size_t>(k) * C + c0);
++            ws[0][k] = bf(static_cast<uint16_t>(wu.x & 0xFFFFu));
++            ws[1][k] = bf(static_cast<uint16_t>(wu.x >> 16));
++            ws[2][k] = bf(static_cast<uint16_t>(wu.y & 0xFFFFu));
++            ws[3][k] = bf(static_cast<uint16_t>(wu.y >> 16));
++        }
++    } else {
++        const uint4 wu0 = reinterpret_cast<const uint4*>(w + static_cast<size_t>(c0) * 4)[0];
++        const uint4 wu1 = reinterpret_cast<const uint4*>(w + static_cast<size_t>(c0) * 4)[1];
++        const uint2 ww[4] = {make_uint2(wu0.x, wu0.y), make_uint2(wu0.z, wu0.w),
++                             make_uint2(wu1.x, wu1.y), make_uint2(wu1.z, wu1.w)};
++#pragma unroll
++        for (int i = 0; i < 4; ++i) {
++            ws[i][0] = bf(static_cast<uint16_t>(ww[i].x & 0xFFFFu));
++            ws[i][1] = bf(static_cast<uint16_t>(ww[i].x >> 16));
++            ws[i][2] = bf(static_cast<uint16_t>(ww[i].y & 0xFFFFu));
++            ws[i][3] = bf(static_cast<uint16_t>(ww[i].y >> 16));
++        }
++    }
++    for (int t = sg.x; t < sg.x + sg.y; ++t) {
++        const size_t at0 = static_cast<size_t>(t) * C + c0;
++        const uint2 rv = *reinterpret_cast<const uint2*>(raw + at0);
++        const float xin[4] = {bf(static_cast<uint16_t>(rv.x & 0xFFFFu)), bf(static_cast<uint16_t>(rv.x >> 16)),
++                              bf(static_cast<uint16_t>(rv.y & 0xFFFFu)), bf(static_cast<uint16_t>(rv.y >> 16))};
++        if (hist) *reinterpret_cast<float4*>(hist + at0) = make_float4(xin[0], xin[1], xin[2], xin[3]);
++        float x[4];
++        if (dyn) {
++            const float4 dv = *reinterpret_cast<const float4*>(dyn + (static_cast<size_t>(t) * kv_heads + h) * 4);
++#pragma unroll
++            for (int i = 0; i < 4; ++i) {
++                float cy = __fadd_rn(__fmul_rn(__fadd_rn(ws[i][0], dv.x), xin[i]),
++                                     __fmul_rn(__fadd_rn(ws[i][1], dv.y), h2[i]));
++                cy = __fadd_rn(cy, __fmul_rn(__fadd_rn(ws[i][2], dv.z), h1[i]));
++                cy = __fadd_rn(cy, __fmul_rn(__fadd_rn(ws[i][3], dv.w), h0[i]));
++                cy = __fdiv_rn(__fadd_rn(cy, xin[i]), 3.0f);
++                x[i] = bf(tobf(cy));
++                h0[i] = h1[i];
++                h1[i] = h2[i];
++                h2[i] = xin[i];
++            }
++        } else {
++#pragma unroll
++            for (int i = 0; i < 4; ++i) {
++                float cy = __fadd_rn(__fmul_rn(ws[i][0], h0[i]), __fmul_rn(ws[i][1], h1[i]));
++                cy = __fadd_rn(cy, __fmul_rn(ws[i][2], h2[i]));
++                cy = __fadd_rn(cy, __fmul_rn(ws[i][3], xin[i]));
++                cy = __fdiv_rn(__fadd_rn(cy, xin[i]), 2.2360679774997896f);
++                x[i] = bf(tobf(cy));
++                h0[i] = h1[i];
++                h1[i] = h2[i];
++                h2[i] = xin[i];
++            }
++        }
++        if (key) {
++            clip(x, qk_clip);
++        } else {
++            const float r = rsqrtf(warpSum(x[0] * x[0] + x[1] * x[1] + x[2] * x[2] + x[3] * x[3]) / kDim + eps);
++#pragma unroll
++            for (int i = 0; i < 4; ++i) x[i] *= r;
++        }
++        const Seg s = segs[rseg[t]];
++        const size_t slot = cellOf(s, kv_heads, ring, h, rpos[t]);
++        if constexpr (KV8) {
++            float amax = 0.0f;
++#pragma unroll
++            for (int i = 0; i < 4; ++i) {
++                x[i] = bf(tobf(x[i]));
++                amax = fmaxf(amax, fabsf(x[i]));
++            }
++            amax = warpMax(amax);
++            const float sc = amax > 0.0f ? amax / 448.0f : 1.0f;
++            uint32_t word = 0;
++#pragma unroll
++            for (int i = 0; i < 4; ++i) {
++                const __nv_fp8_e4m3 c(x[i] / sc);
++                word |= static_cast<uint32_t>(c.__x) << (8 * i);
++            }
++            uint8_t* dst = reinterpret_cast<uint8_t*>(key ? kc : vc) + s.off + slot * kDim;
++            reinterpret_cast<uint32_t*>(dst)[lane] = word;
++            if (lane == 0) (key ? ksc : vsc)[scaleBase(s, kv_heads, ring, h) + static_cast<size_t>(rpos[t] % ring) * scaleStep(s)] = sc;
++        } else {
++            uint16_t o[4];
++#pragma unroll
++            for (int i = 0; i < 4; ++i) o[i] = tobf(x[i]);
++            uint16_t* dst = (key ? kc : vc) + s.off + slot * kDim;
++            reinterpret_cast<uint2*>(dst)[lane] =
++                make_uint2(static_cast<uint32_t>(o[0]) | (static_cast<uint32_t>(o[1]) << 16),
++                           static_cast<uint32_t>(o[2]) | (static_cast<uint32_t>(o[3]) << 16));
++        }
++    }
++    *reinterpret_cast<float4*>(st + c0) = make_float4(h0[0], h0[1], h0[2], h0[3]);
++    *reinterpret_cast<float4*>(st + C + c0) = make_float4(h1[0], h1[1], h1[2], h1[3]);
++    *reinterpret_cast<float4*>(st + 2 * C + c0) = make_float4(h2[0], h2[1], h2[2], h2[3]);
++}
++
+ }  // namespace ink2
+ 
+ using ink2::Seg;
+@@ -323,6 +488,15 @@ extern "C" __global__ void tf_ink2_prep_conv8(TF_INK2_PREP_ARGS, float* __restri
+     ink2::prepConvRow<true>(TF_INK2_PREP_PASS, ksc, vsc, TF_INK2_CONV_PASS);
+ }
+ 
++extern "C" __global__ void tf_ink2_prep_conv_v2(TF_INK2_PREP_ARGS, TF_INK2_CONV_ARGS) {
++    ink2::prepConvRowV2<false>(TF_INK2_PREP_PASS, nullptr, nullptr, TF_INK2_CONV_PASS);
++}
++
++extern "C" __global__ void tf_ink2_prep_conv8_v2(TF_INK2_PREP_ARGS, float* __restrict__ ksc, float* __restrict__ vsc,
++                                                 TF_INK2_CONV_ARGS) {
++    ink2::prepConvRowV2<true>(TF_INK2_PREP_PASS, ksc, vsc, TF_INK2_CONV_PASS);
++}
++
+ // tab[row, head, d] = bf16(rel[row, head, :] . proj[:, d]) for d < 1024, fp32 sums in tap order (rel_logits_proj).
+ extern "C" __global__ void tf_ink2_rel_table(const uint16_t* __restrict__ rel, const uint16_t* __restrict__ proj,
+                                              uint16_t* __restrict__ tab) {
+diff --git a/zig/kernels/cuda/inkling2/ops.cu b/zig/kernels/cuda/inkling2/ops.cu
+index c5b9521..8bc572c 100644
+--- a/zig/kernels/cuda/inkling2/ops.cu
++++ b/zig/kernels/cuda/inkling2/ops.cu
+@@ -38,6 +38,20 @@ __device__ __forceinline__ void blockSums(float (&v)[N], float* sh) {
+     }
+ }
+ 
++// Dynamic-count variant of blockSums: identical per-element warpSum -> smem -> warp-0 warpSum order for `count` items.
++__device__ __forceinline__ void blockSumsN(float* v, int count, float* sh) {
++    const int lane = threadIdx.x & 31, w = threadIdx.x >> 5, nw = blockDim.x >> 5;
++    for (int i = 0; i < count; ++i) v[i] = warpSum(v[i]);
++    __syncthreads();
++    if (lane == 0)
++        for (int i = 0; i < count; ++i) sh[i * 32 + w] = v[i];
++    __syncthreads();
++    for (int i = 0; i < count; ++i) {
++        float t = lane < nw ? sh[i * 32 + lane] : 0.0f;
++        v[i] = __shfl_sync(0xffffffffu, warpSum(t), 0);
++    }
++}
++
+ }  // namespace ink2o
+ 
+ using namespace ink2o;
+@@ -262,6 +276,112 @@ extern "C" __global__ void __launch_bounds__(512) tf_ink2_mix_rows(const MixArgs
+     }
+ }
+ 
++// SM120 low-barrier register-cached mix (TF_INKLING2_QKV_V2): specializes NQ = 1 or 3 for C <= 5 * 512 (Mini C = 2304),
++// batches all block norms/dots into ONE blockSumsN call (2 barriers vs 2*n), and keeps hc[NQ][5] in registers to fuse
++// Pass 2 + Pass 3 into a single pass (zero SMEM staging, zero register spill, bitwise identical to tf_ink2_mix_rows).
++template <int NQ>
++__device__ __forceinline__ void mixV2(const MixArgs& a) {
++    constexpr int kPer = 5;
++    constexpr int kMaxV = (kMaxBlocks + 1) * (1 + NQ);
++    __shared__ float sh[32 * kMaxV];
++    __shared__ float wts[NQ][kMaxBlocks + 1];
++    __shared__ float rr[kMaxBlocks + 1];
++    const size_t row = blockIdx.x;
++    const int C = a.C, n = a.n_blocks + 1;
++    auto entry = [&](int j, int c) -> float {
++        if (j < a.n_blocks) return bf(a.blocks[j][row * C + c]);
++        return a.partial_bf16 ? bf(static_cast<const uint16_t*>(a.partial)[row * C + c])
++                              : static_cast<const float*>(a.partial)[row * C + c];
++    };
++    if (a.query) {
++        float v[kMaxV];
++        const int nv = n * (1 + NQ);
++        for (int i = 0; i < nv; ++i) v[i] = 0.0f;
++#pragma unroll
++        for (int k = 0; k < kPer; ++k) {
++            const int c = threadIdx.x + k * 512;
++            if (c < C) {
++                float qc[NQ];
++#pragma unroll
++                for (int q = 0; q < NQ; ++q) qc[q] = a.query[static_cast<size_t>(q) * C + c];
++                for (int j = 0; j < n; ++j) {
++                    const float x = entry(j, c);
++                    const int base = j * (1 + NQ);
++                    v[base] += x * x;
++#pragma unroll
++                    for (int q = 0; q < NQ; ++q) v[base + 1 + q] += x * qc[q];
++                }
++            }
++        }
++        blockSumsN(v, nv, sh);
++        if (threadIdx.x == 0) {
++            const float inv_sqrt_c = rsqrtf(static_cast<float>(C));
++            for (int j = 0; j < n; ++j) {
++                const int base = j * (1 + NQ);
++                const float r = rsqrtf(v[base] / C + 1e-6f);
++                rr[j] = r;
++#pragma unroll
++                for (int q = 0; q < NQ; ++q) wts[q][j] = v[base + 1 + q] * r * inv_sqrt_c;
++            }
++        }
++        __syncthreads();
++        if (threadIdx.x < NQ) {
++            float* l = wts[threadIdx.x];
++            float m = -INFINITY, t = 0.0f;
++            for (int j = 0; j < n; ++j) m = fmaxf(m, l[j]);
++            for (int j = 0; j < n; ++j) t += expf(l[j] - m);
++            for (int j = 0; j < n; ++j) l[j] = expf(l[j] - m) / t;
++        }
++        __syncthreads();
++    }
++    float s[NQ];
++    float hc[NQ][kPer];
++#pragma unroll
++    for (int q = 0; q < NQ; ++q) s[q] = 0.0f;
++#pragma unroll
++    for (int k = 0; k < kPer; ++k) {
++        const int c = threadIdx.x + k * 512;
++        if (c < C) {
++            float h[NQ];
++#pragma unroll
++            for (int q = 0; q < NQ; ++q) h[q] = 0.0f;
++            if (a.query) {
++                for (int j = 0; j < n; ++j) {
++                    const float xr = entry(j, c) * rr[j];
++#pragma unroll
++                    for (int q = 0; q < NQ; ++q) h[q] += wts[q][j] * xr;
++                }
++            } else {
++                const float x = entry(a.n_blocks, c);
++#pragma unroll
++                for (int q = 0; q < NQ; ++q) h[q] = x;
++            }
++#pragma unroll
++            for (int q = 0; q < NQ; ++q) {
++                hc[q][k] = h[q];
++                s[q] += h[q] * h[q];
++            }
++        } else {
++#pragma unroll
++            for (int q = 0; q < NQ; ++q) hc[q][k] = 0.0f;
++        }
++    }
++    blockSums<NQ>(s, sh);
++#pragma unroll
++    for (int q = 0; q < NQ; ++q) {
++        const float r = rsqrtf(s[q] / C + a.eps);
++        uint16_t* o = a.out + (static_cast<size_t>(q) * a.rows + row) * C;
++#pragma unroll
++        for (int k = 0; k < kPer; ++k) {
++            const int c = threadIdx.x + k * 512;
++            if (c < C) o[c] = tobf(bf(a.norm[q][c]) * (hc[q][k] * r));
++        }
++    }
++}
++
++extern "C" __global__ void __launch_bounds__(512) tf_ink2_mix_v2_q1(const MixArgs a) { mixV2<1>(a); }
++extern "C" __global__ void __launch_bounds__(512) tf_ink2_mix_v2_q3(const MixArgs a) { mixV2<3>(a); }
++
+ // out[row, j] = x[row, :] . W[j, :] in fp32 (bf16 inputs), a warp an output; act 1 takes the sigmoid; bf16 or fp32 out.
+ extern "C" __global__ void __launch_bounds__(256) tf_ink2_rowdot(const uint16_t* __restrict__ x, const uint16_t* __restrict__ W,
+                                                                 void* __restrict__ out, int J, int C, int out_bf16, int act) {
+@@ -615,6 +735,68 @@ extern "C" __global__ void __launch_bounds__(128) tf_ink2_conv(const ConvArgs a)
+     state[2 * C + c] = last ? h2 : input(end - 1);
+ }
+ 
++// SM120 high-occupancy decode conv (TF_INKLING2_CONV_V2): 1 warp (32 channels) per CTA (4x CTA grid: 72/144 CTAs vs
++// 18/36) and hoisted coalesced uint2 tap weight loads outside the row loop; bitwise identical to tf_ink2_conv.
++extern "C" __global__ void __launch_bounds__(32) tf_ink2_conv_v2(const ConvArgs a) {
++    const int c = blockIdx.x * 32 + threadIdx.x;
++    const int C = a.C, r0 = blockIdx.z * 32, hd = a.dyn ? c / (C / a.heads) : 0;
++    const int4 sg = a.segs ? a.segs[blockIdx.y] : make_int4(0, a.rows, 0, 0);
++    if (c >= C || r0 >= sg.y) return;
++    float* state = a.state + sg.z * a.state_stride;
++    const auto input = [&](int t) {
++        const size_t at = static_cast<size_t>(t) * C + c;
++        float x = a.x_bf16 ? bf(static_cast<const uint16_t*>(a.x)[at]) : static_cast<const float*>(a.x)[at];
++        for (int r = 1; r < a.parts; ++r) x += static_cast<const float*>(a.x)[at + r * a.part_stride];
++        return a.round_in ? bfr(x) : x;
++    };
++    const int t0 = sg.x + r0, t1 = sg.x + min(sg.y, r0 + 32), end = sg.x + sg.y;
++    float h0 = r0 == 0 ? state[c] : input(t0 - 3);
++    float h1 = r0 == 0 ? state[C + c] : input(t0 - 2);
++    float h2 = r0 == 0 ? state[2 * C + c] : input(t0 - 1);
++    float w0, w1, w2, w3;
++    if (a.dyn) {
++        w0 = bf(a.w[c]);
++        w1 = bf(a.w[C + c]);
++        w2 = bf(a.w[2 * C + c]);
++        w3 = bf(a.w[3 * C + c]);
++    } else {
++        const uint2 w4 = *reinterpret_cast<const uint2*>(a.w + static_cast<size_t>(c) * kConvTaps);
++        w0 = bf(static_cast<uint16_t>(w4.x & 0xFFFFu));
++        w1 = bf(static_cast<uint16_t>(w4.x >> 16));
++        w2 = bf(static_cast<uint16_t>(w4.y & 0xFFFFu));
++        w3 = bf(static_cast<uint16_t>(w4.y >> 16));
++    }
++    for (int t = t0; t < t1; ++t) {
++        const size_t at = static_cast<size_t>(t) * C + c;
++        const float x = input(t);
++        float y;
++        if (a.hist) a.hist[at] = x;
++        if (a.dyn) {
++            const float* d = a.dyn + (static_cast<size_t>(t) * a.heads + hd) * kConvTaps;
++            y = (w0 + d[0]) * x + (w1 + d[1]) * h2;
++            y += (w2 + d[2]) * h1;
++            y += (w3 + d[3]) * h0;
++            y = (y + x) / 3.0f;
++        } else {
++            y = w0 * h0 + w1 * h1;
++            y += w2 * h2;
++            y += w3 * x;
++            y = (y + x) / 2.2360679774997896f;
++        }
++        if (a.mode == 0) a.out[at] = tobf(y);
++        else if (a.mode == 1) a.resid[at] = (a.base ? bf(a.base[at]) : 0.0f) + bfr(y);
++        else a.out[at] = tobf(a.resid[at] + bfr(y));
++        h0 = h1;
++        h1 = h2;
++        h2 = x;
++    }
++    if (r0 != 0) return;
++    const bool last = t1 == end;
++    state[c] = last ? h0 : input(end - 3);
++    state[C + c] = last ? h1 : input(end - 2);
++    state[2 * C + c] = last ? h2 : input(end - 1);
++}
++
+ // A conv site of every slot: slot 0's state, its C, and byte offsets of its rows in a hist and in a slot's backup.
+ struct RewindSite {
+     float* state;
+@@ -1091,6 +1273,76 @@ extern "C" __global__ void __launch_bounds__(256) tf_ink2_split_cols(const uint1
+     }
+ }
+ 
++// SM120 parallel split_cols (TF_INKLING2_QKV_V2): grid = (rows, total_tiles), block = 64 (512 bf16 / 1024 B per CTA),
++// raising CTA count 18x (126 CTAs at B=7 vs 7) with identical 16-byte uint4 copies.
++extern "C" __global__ void __launch_bounds__(64) tf_ink2_split_cols_v2(const uint16_t* __restrict__ src, int ld,
++                                                                       const SplitCols a) {
++    const size_t row = blockIdx.x;
++    int tile = blockIdx.y;
++    for (int p = 0; p < a.n; ++p) {
++        const int nvec = a.w[p] / 8;
++        const int ptiles = (nvec + 63) / 64;
++        if (tile < ptiles) {
++            const int i = tile * 64 + threadIdx.x;
++            if (i < nvec) {
++                const uint4* in = reinterpret_cast<const uint4*>(src + row * ld + a.off[p]);
++                uint4* out = reinterpret_cast<uint4*>(a.dst[p] + row * a.w[p]);
++                out[i] = in[i];
++            }
++            return;
++        }
++        tile -= ptiles;
++    }
++}
++
++// Fused global-layer k_taps + v_taps projection (TF_INKLING2_QKV_V2): replaces two 4-CTA tf_dense_rows_scaled launches
++// with one 64-CTA 1-warp-per-tap launch using the exact same uint4 (VEC=8) __fmaf_rn + __fadd_rn shuffle tree and bf16
++// rounding as dense_rows.cu (bitwise identical for rows <= 16, K % 256 == 0).
++extern "C" __global__ void __launch_bounds__(32) tf_ink2_taps_kv(const __nv_bfloat16* __restrict__ xk,
++                                                                 const __nv_bfloat16* __restrict__ xv,
++                                                                 const __nv_bfloat16* __restrict__ wk,
++                                                                 const __nv_bfloat16* __restrict__ wv,
++                                                                 float* __restrict__ outk, float* __restrict__ outv,
++                                                                 int rows, int n, int k) {
++    const int lane = threadIdx.x;
++    const int col = blockIdx.x;
++    const int side = blockIdx.y;
++    if (col >= n || rows > 16) return;
++    const __nv_bfloat16* x = side == 0 ? xk : xv;
++    const __nv_bfloat16* w = (side == 0 ? wk : wv) + static_cast<size_t>(col) * k;
++    float* out = side == 0 ? outk : outv;
++    float acc[16];
++#pragma unroll
++    for (int r = 0; r < 16; ++r) acc[r] = 0.0f;
++    for (int k0 = lane * 8; k0 < k; k0 += 256) {
++        const uint4 wu = *reinterpret_cast<const uint4*>(w + k0);
++        const __nv_bfloat162* wh = reinterpret_cast<const __nv_bfloat162*>(&wu);
++        float wf[8];
++#pragma unroll
++        for (int i = 0; i < 4; ++i) {
++            const float2 t = __bfloat1622float2(wh[i]);
++            wf[2 * i] = t.x;
++            wf[2 * i + 1] = t.y;
++        }
++        for (int r = 0; r < rows; ++r) {
++            const uint4 xu = *reinterpret_cast<const uint4*>(x + static_cast<size_t>(r) * k + k0);
++            const __nv_bfloat162* xh = reinterpret_cast<const __nv_bfloat162*>(&xu);
++#pragma unroll
++            for (int i = 0; i < 4; ++i) {
++                const float2 t = __bfloat1622float2(xh[i]);
++                acc[r] = __fmaf_rn(t.x, wf[2 * i], acc[r]);
++                acc[r] = __fmaf_rn(t.y, wf[2 * i + 1], acc[r]);
++            }
++        }
++    }
++    for (int r = 0; r < rows; ++r) {
++        float v = acc[r];
++        for (int m = 16; m > 0; m >>= 1) v = __fadd_rn(v, __shfl_xor_sync(0xFFFFFFFFu, v, m));
++        v = __fmul_rn(__bfloat162float(__float2bfloat16_rn(v)), 1.0f);
++        if (lane == 0) out[static_cast<size_t>(r) * n + col] = v;
++    }
++}
++
+ // Structured output, greedy: row r's argmax over the tokens its grammar bits allow (bit t % 32 of word t / 32,
+ // W words a row, tokens past V ignored). The first maximum wins, as the unmasked argmax orders ties; a row with no
+ // allowed token holding a finite or +inf score writes 0xFFFFFFFF. The logits are read only.
+diff --git a/zig/kernels/cuda/qmmf.cu b/zig/kernels/cuda/qmmf.cu
+index d5a20c7..aa4b9dd 100644
+--- a/zig/kernels/cuda/qmmf.cu
++++ b/zig/kernels/cuda/qmmf.cu
+@@ -95,6 +95,9 @@ TF_QMMF3(FP8, 64, false) TF_QMMF3(FP8, 64, true)
+ TF_QMMF3(BF16, 16, false) TF_QMMF3(BF16, 16, true) TF_QMMF3(BF16, 32, false) TF_QMMF3(BF16, 32, true)
+ TF_QMMF3(BF16, 64, false) TF_QMMF3(BF16, 64, true)
+ #undef TF_QMMF3
++#define TF_QMMF3_HALF(MODE, CL)     template __global__ void qmmf_kernel3<MODE, 16, 32, 1, 4, 4, false, CL, false>(         const __nv_bfloat16* __restrict__, const unsigned char* __restrict__, const uint8_t* __restrict__, float,         void* __restrict__, float* __restrict__, int, int, int, int, int, int, int, int, int, long long);
++TF_QMMF3_HALF(BF16, false) TF_QMMF3_HALF(BF16, true)
++#undef TF_QMMF3_HALF
+ 
+ // The shared down has one K slice; only the output address changes from the existing BF16-weight product.
+ #define TF_SHARED_DOWN(NAME, BM, BN) \
+diff --git a/zig/src/cuda/qmmf.zig b/zig/src/cuda/qmmf.zig
+index 32659d2..339c6a6 100644
+--- a/zig/src/cuda/qmmf.zig
++++ b/zig/src/cuda/qmmf.zig
+@@ -108,6 +108,12 @@ fn threeSymbol(comptime mode: Mode, comptime bm: u32, comptime cluster: bool) [:
+     return std.fmt.comptimePrint(name, .{ @backingInt(mode), bm, @intFromBool(cluster) });
+ }
+ 
++/// qmmf_kernel3's 32-column half tile (bf16 out, BM=16, BN=32, not fused) so half_below > 540 preserves single-launch QKV3.
++fn threeHalfSymbol(comptime mode: Mode, comptime cluster: bool) [:0]const u8 {
++    const name = "_ZN7tf_qmmf12qmmf_kernel3ILi{d}ELi16ELi32ELi1ELi4ELi4ELb0ELb{d}ELb0EEEvPK13__nv_bfloat16PKhS5_fPvPfiiiiiiiiix";
++    return std.fmt.comptimePrint(name, .{ @backingInt(mode), @intFromBool(cluster) });
++}
++
+ /// The 16-row tile at 32 columns a block (MXFP8 and BF16): plain, then with a cluster.
+ fn halfSymbol(comptime mode: Mode, comptime cluster: bool, comptime wide: bool) [:0]const u8 {
+     const name = "_ZN7tf_qmmf11qmmf_kernelILi{d}ELi16ELi32ELi1ELi4ELi4ELb{d}ELb{d}ELb0EEEvPK13__nv_bfloat16PKhS5_fPvPfiiiiiii";
+@@ -228,6 +234,7 @@ pub const Lane = struct {
+     clusters: bool, // sm_90 on: slices meet in a cluster's shared memory
+     pdl: bool = false, // decode launches dependent (qmmf_kernel waits after its weight loads); weights fixed after load
+     three: [2][6]Function = undefined, // qmmf_kernel3 (FP8, then BF16): row tiles 16, 32, 64, each plain then cluster
++    three_half: [2]Function = undefined, // qmmf_kernel3 BF16 BN=32 half tile: plain then cluster
+ 
+     /// TF_QMMF_BN64_NAT_E4M3=0: FP8 weight tiles narrower than 128 columns widen e4m3 by fp8pair's bf16 fma, as
+     /// before; on (default), by the native cvt.rn.bf16x2.e4m3x2 the 128-column tiles use (the same bf16 values).
+@@ -267,6 +274,11 @@ pub const Lane = struct {
+             try f.allowDynamicShared(sharedBytes(mode, bm));
+             l.three[mi][ti * 2 + ci] = f;
+         };
++        inline for (.{ false, true }, 0..) |cl, ci| {
++            const f = try mod.function(threeHalfSymbol(.bf16, cl));
++            try f.allowDynamicShared(halfShared(.bf16));
++            l.three_half[ci] = f;
++        }
+         l.half_below = try halfBelow(deviceSms(d));
+         return l;
+     }
+@@ -346,7 +358,9 @@ pub const Lane = struct {
+         if (p.fused or p.reduce or l.usesPrompt(m, w)) return false;
+         const rows_t = (m + p.bm - 1) / p.bm;
+         const tiles = (w.n + bn - 1) / bn;
+-        if (halfModeIndex(w.mode) != null and p.bm == 16 and rows_t * tiles * p.sk < l.half_below) return false;
++        const use_half = halfModeIndex(w.mode) != null and p.bm == 16 and rows_t * tiles * p.sk < l.half_below;
++        const cols: usize = if (use_half) 32 else bn;
++        const n_tiles = (w.n + cols - 1) / cols;
+         const ti: usize = if (p.bm == 16) 0 else if (p.bm == 32) 1 else 2;
+         const band = @max(1, @min(rows_t, (12 << 20) / (p.bm * w.k * 2)));
+         var args: launch_.Args = .{};
+@@ -358,10 +372,11 @@ pub const Lane = struct {
+         args.add(@as(u64, 0));
+         for ([_]usize{ m, w.n, w.k, p.sk, w.npad, if (m == 1) w.k else ldx, band, n1, n2 }) |v| args.add(@as(i32, @intCast(v)));
+         args.add(@as(i64, @intCast(xstep / 2)));
+-        try launch_.launch(l.three[mi][ti * 2 + @intFromBool(p.cluster)], .{
+-            .grid = .{ .x = @intCast(rows_t * tiles), .y = 1, .z = p.sk },
++        const f = if (use_half) l.three_half[@intFromBool(p.cluster)] else l.three[mi][ti * 2 + @intFromBool(p.cluster)];
++        try launch_.launch(f, .{
++            .grid = .{ .x = @intCast(rows_t * n_tiles), .y = 1, .z = p.sk },
+             .block = .{ .x = threads, .y = 1, .z = 1 },
+-            .shared = sharedBytes(w.mode, p.bm),
++            .shared = if (use_half) halfShared(w.mode) else sharedBytes(w.mode, p.bm),
+             .cluster = if (p.cluster) .{ .x = 1, .y = 1, .z = p.sk } else null,
+             .pdl = l.pdl,
+         }, s, &args);
+diff --git a/zig/src/families/inkling2/kernels.zig b/zig/src/families/inkling2/kernels.zig
+index 9421e8e..bfcbcc2 100644
+--- a/zig/src/families/inkling2/kernels.zig
++++ b/zig/src/families/inkling2/kernels.zig
+@@ -122,6 +122,8 @@ pub const Kernels = struct {
+     prep8: cuda.Function,
+     prep_conv: cuda.Function,
+     prep_conv8: cuda.Function,
++    prep_conv_v2: cuda.Function,
++    prep_conv8_v2: cuda.Function,
+     attn8: cuda.Function,
+     attn_fold8: cuda.Function,
+     attn_prompt8: cuda.Function,
+@@ -198,6 +200,8 @@ pub const Kernels = struct {
+             .prep8 = try mod.function("tf_ink2_prep8"),
+             .prep_conv = try mod.function("tf_ink2_prep_conv"),
+             .prep_conv8 = try mod.function("tf_ink2_prep_conv8"),
++            .prep_conv_v2 = try mod.function("tf_ink2_prep_conv_v2"),
++            .prep_conv8_v2 = try mod.function("tf_ink2_prep_conv8_v2"),
+             .attn8 = try mod.function("tf_ink2_attn8"),
+             .attn_fold8 = try mod.function("tf_ink2_attn_fold8"),
+             .prep = try mod.function("tf_ink2_prep"),
+@@ -301,7 +305,9 @@ pub fn prepConv(k: *const Kernels, s: cuda.Stream, r: Rows, l: Layer, c: Prep, r
+     a.add(cp.conv_segs);
+     a.add(int(cp.n_streams));
+     for ([_]u64{ cp.k_state, cp.v_state, cp.k_w, cp.v_w, cp.k_dyn, cp.v_dyn, cp.k_hist, cp.v_hist }) |v| a.add(v);
+-    try go(if (kv.fp8()) k.prep_conv8 else k.prep_conv, s, .{ .x = @max(r.rows, cp.n_streams), .y = r.heads + 2 * r.kv_heads }, 32, &a);
++    const conv_v2 = if (std.c.getenv("TF_INKLING2_CONV_V2")) |v| (v[0] != 0 and v[0] != '0') else (k.sms >= 96);
++    const f = if (conv_v2) (if (kv.fp8()) k.prep_conv8_v2 else k.prep_conv_v2) else (if (kv.fp8()) k.prep_conv8 else k.prep_conv);
++    try go(f, s, .{ .x = @max(r.rows, cp.n_streams), .y = r.heads + 2 * r.kv_heads }, 32, &a);
+ }
+ 
+ /// K and V only (written to caches at pos % ring); skips Q and rel when last-visit outputs are unread.
+diff --git a/zig/src/families/inkling2/mini_visit.zig b/zig/src/families/inkling2/mini_visit.zig
+index 3fc981e..df65b40 100644
+--- a/zig/src/families/inkling2/mini_visit.zig
++++ b/zig/src/families/inkling2/mini_visit.zig
+@@ -672,12 +672,16 @@ fn visitOne(m: *Model, k: *const Kernels, s: cuda.Stream, r: *const Rows, v: u32
+     const kvw = kvWidth(m);
+     const kvh: usize = t.local.kv;
+     const taps = kvh * config.conv_taps;
+-    if (global) for ([_]u64{ xk, xv }, [_]u64{ a.k_taps, a.v_taps }, 0..) |x, w, side| {
+-        // the taps as torch's bf16 linear leaves them: float(bf16(sum)) times 1
+-        if (r.prompt and ops.rowdotTcFits(n, h)) {
+-            try ops.rowdotTc(&k.ops, s, x, w, m.s.dyn[side], m.w.ones, n, taps, h, taps, .scaled);
+-        } else try k.dense.rowsScaled(s, x, h, w, m.w.ones, m.s.dyn[side], taps, n, taps, h);
+-    };
++    if (global) {
++        if (!r.prompt and ops.qkvV2On(k.ops.sms) and n <= 16 and h % 256 == 0) {
++            try ops.tapsKv(&k.ops, s, xk, xv, a.k_taps, a.v_taps, m.s.dyn[0], m.s.dyn[1], n, taps, h);
++        } else for ([_]u64{ xk, xv }, [_]u64{ a.k_taps, a.v_taps }, 0..) |x, w, side| {
++            // the taps as torch's bf16 linear leaves them: float(bf16(sum)) times 1
++            if (r.prompt and ops.rowdotTcFits(n, h)) {
++                try ops.rowdotTc(&k.ops, s, x, w, m.s.dyn[side], m.w.ones, n, taps, h, taps, .scaled);
++            } else try k.dense.rowsScaled(s, x, h, w, m.w.ones, m.s.dyn[side], taps, n, taps, h);
++        }
++    }
+     // q, rel and the caches' new K and V rows, the bias table, then attention through the sink and the output gate
+     const l = if (global) m.full else m.slideLayer(r.prompt);
+     const rows: attn.Rows = .{ .rows = @intCast(n), .heads = t.local.q, .kv_heads = t.local.kv, .pos = m.s.pos, .seg_of = m.s.seg_of, .segs = m.s.segs[@intFromBool(global)], .tiles = m.s.tiles, .n_tiles = r.n_tiles, .last_pos = r.last_pos, .streams = @intCast(r.streams), .off = if (global) r.globalOff(m) else null, .prompt = r.prompt, .pad = if (global) m.fullPad() else 0 };
+diff --git a/zig/src/families/inkling2/ops.zig b/zig/src/families/inkling2/ops.zig
+index d363299..c68ab34 100644
+--- a/zig/src/families/inkling2/ops.zig
++++ b/zig/src/families/inkling2/ops.zig
+@@ -69,6 +69,8 @@ pub const Kernels = struct {
+     embed: cuda.Function,
+     mix: cuda.Function,
+     mix_rows: cuda.Function,
++    mix_v2_q1: cuda.Function,
++    mix_v2_q3: cuda.Function,
+     rowdot: cuda.Function,
+     rowdot_rows: cuda.Function,
+     topk: cuda.Function,
+@@ -76,6 +78,7 @@ pub const Kernels = struct {
+     topk_plan: cuda.Function,
+     gateup: cuda.Function,
+     conv: cuda.Function,
++    conv_v2: cuda.Function,
+     softcap: cuda.Function,
+     softcap_bf16: cuda.Function,
+     top1: cuda.Function,
+@@ -88,6 +91,8 @@ pub const Kernels = struct {
+     headx: bf16x.Fns, // the head on the coded weights
+     bf16x_unpack: cuda.Function,
+     split_cols: cuda.Function,
++    split_cols_v2: cuda.Function,
++    taps_kv: cuda.Function,
+     masked_argmax: cuda.Function,
+     masked_argmax16: cuda.Function,
+     grammar_guard: cuda.Function,
+@@ -115,6 +120,8 @@ pub const Kernels = struct {
+             .embed = try mod.function("tf_ink2_embed"),
+             .mix = try mod.function("tf_ink2_mix"),
+             .mix_rows = try mod.function("tf_ink2_mix_rows"),
++            .mix_v2_q1 = try mod.function("tf_ink2_mix_v2_q1"),
++            .mix_v2_q3 = try mod.function("tf_ink2_mix_v2_q3"),
+             .rowdot = try mod.function("tf_ink2_rowdot"),
+             .rowdot_rows = try mod.function("tf_ink2_rowdot_rows"),
+             .topk = try mod.function("tf_ink2_topk"),
+@@ -122,6 +129,7 @@ pub const Kernels = struct {
+             .topk_plan = try mod.function("tf_ink2_topk_plan"),
+             .gateup = try mod.function("tf_ink2_gateup"),
+             .conv = try mod.function("tf_ink2_conv"),
++            .conv_v2 = try mod.function("tf_ink2_conv_v2"),
+             .softcap = try mod.function("tf_ink2_softcap"),
+             .softcap_bf16 = try mod.function("tf_ink2_softcap_bf16"),
+             .top1 = try mod.function("tf_ink2_top1"),
+@@ -130,6 +138,8 @@ pub const Kernels = struct {
+             .rewind = try mod.function("tf_ink2_conv_rewind"),
+             .race1 = try mod.function("tf_ink2_race1"),
+             .split_cols = try mod.function("tf_ink2_split_cols"),
++            .split_cols_v2 = try mod.function("tf_ink2_split_cols_v2"),
++            .taps_kv = try mod.function("tf_ink2_taps_kv"),
+             .masked_argmax = try mod.function("tf_ink2_masked_argmax"),
+             .masked_argmax16 = try mod.function("tf_ink2_masked_argmax16"),
+             .grammar_guard = try mod.function("tf_ink2_grammar_guard"),
+@@ -213,6 +223,26 @@ pub fn convFits(c: ConvArgs) error{Inkling2ConvHeads}!void {
+     if (c.dyn != 0 and (c.heads <= 0 or c.c <= 0 or @rem(c.c, c.heads) != 0)) return error.Inkling2ConvHeads;
+ }
+ 
++/// TF_INKLING2_CONV_V2=0 disables SM120 1-warp/CTA hoisted-weight conv & vectorized prep_conv (auto-ON on sms >= 96).
++pub fn convV2For(value: ?[]const u8, sms: u32) bool {
++    if (value) |v| return v.len > 0 and v[0] != '0';
++    return sms >= 96;
++}
++
++pub fn convV2On(sms: u32) bool {
++    return convV2For(if (std.c.getenv("TF_INKLING2_CONV_V2")) |v| std.mem.span(v) else null, sms);
++}
++
++/// TF_INKLING2_QKV_V2=0 disables SM120 register-cached mix, parallel split_cols and fused kv taps (auto-ON on sms >= 96).
++pub fn qkvV2For(value: ?[]const u8, sms: u32) bool {
++    if (value) |v| return v.len > 0 and v[0] != '0';
++    return sms >= 96;
++}
++
++pub fn qkvV2On(sms: u32) bool {
++    return qkvV2For(if (std.c.getenv("TF_INKLING2_QKV_V2")) |v| std.mem.span(v) else null, sms);
++}
++
+ /// The residual mix of each row and query, normed: a block a row.
+ pub fn mix(k: *const Kernels, s: cuda.Stream, m: MixArgs) !void {
+     try mixFits(m.c);
+@@ -220,6 +250,9 @@ pub fn mix(k: *const Kernels, s: cuda.Stream, m: MixArgs) !void {
+     a.add(m);
+     // the narrow kernel measured slower on GB10 (38 vs 27 us a decode row); TF_INKLING2_MIX_NARROW=1 restores it
+     const narrow = m.rows <= 16 and std.c.getenv("TF_INKLING2_MIX_NARROW") != null;
++    if (!narrow and qkvV2On(k.sms) and m.c <= 5 * 512 and (m.nq == 1 or m.nq == 3)) {
++        return go(if (m.nq == 1) k.mix_v2_q1 else k.mix_v2_q3, s, .{ .x = @intCast(m.rows) }, 512, &a);
++    }
+     try go(if (narrow) k.mix else k.mix_rows, s, .{ .x = @intCast(m.rows) }, 512, &a); // equal bits either way
+ }
+ 
+@@ -337,6 +370,9 @@ pub fn conv(k: *const Kernels, s: cuda.Stream, c: ConvArgs, streams: usize) !voi
+     a.add(c);
+     // a stream's rows in blocks of 32 (blocks past a stream's rows return at once)
+     const z: u32 = @intCast(std.math.divCeil(i32, c.rows, 32) catch unreachable);
++    if (convV2On(k.sms) and c.rows <= 32) {
++        return go(k.conv_v2, s, .{ .x = @intCast(std.math.divCeil(i32, c.c, 32) catch unreachable), .y = @intCast(streams), .z = z }, 32, &a);
++    }
+     try go(k.conv, s, .{ .x = @intCast(std.math.divCeil(i32, c.c, 128) catch unreachable), .y = @intCast(streams), .z = z }, 128, &a);
+ }
+ 
+@@ -626,9 +662,28 @@ pub fn splitCols(k: *const Kernels, s: cuda.Stream, src: u64, ld: usize, rows: u
+     args.add(src);
+     args.add(int(ld));
+     args.add(a);
++    if (qkvV2On(k.sms) and rows <= 32) {
++        var total_tiles: u32 = 0;
++        const np: usize = @intCast(a.n);
++        for (0..np) |p| {
++            const nvec: u32 = @intCast(@divTrunc(a.w[p], 8));
++            total_tiles += (nvec + 63) / 64;
++        }
++        if (total_tiles > 0) {
++            return go(k.split_cols_v2, s, .{ .x = @intCast(rows), .y = total_tiles }, 64, &args);
++        }
++    }
+     try go(k.split_cols, s, .{ .x = @intCast(rows) }, 256, &args);
+ }
+ 
++/// Fused global-layer k_taps and v_taps projection (1 warp per output tap across both sides, rows <= 16, k % 256 == 0).
++pub fn tapsKv(k: *const Kernels, s: cuda.Stream, xk: u64, xv: u64, wk: u64, wv: u64, outk: u64, outv: u64, rows: usize, n: usize, h: usize) !void {
++    var args: cuda.Args = .{};
++    for ([_]u64{ xk, xv, wk, wv, outk, outv }) |ptr| args.add(ptr);
++    for ([_]usize{ rows, n, h }) |v| args.add(int(v));
++    try go(k.taps_kv, s, .{ .x = @intCast(n), .y = 2 }, 32, &args);
++}
++
+ pub fn visEmbed(k: *const Kernels, s: cuda.Stream, patch_emb: u64, pos_tab: u64, cls_emb: u64, cls_pos: u64, out: u64, gh: usize, gw: usize, merge: usize, grid: usize, h: usize) !void {
+     var args: cuda.Args = .{};
+     for ([_]u64{ patch_emb, pos_tab, cls_emb, cls_pos, out }) |p| args.add(p);
+@@ -668,3 +723,15 @@ test "ops: lazyGrid keeps GB10 floors and scales proportionally with SM count" {
+     try std.testing.expectEqual(@as(u32, 680), lazyGrid(170, 4, 192));
+     try std.testing.expectEqual(@as(u32, 1504), lazyGrid(188, 8, 384));
+ }
++
++test "ops: SM120 conv v2 and qkv v2 auto-enable on sms >= 96 and honor env overrides" {
++    try std.testing.expect(!convV2For(null, 48));
++    try std.testing.expect(convV2For(null, 96));
++    try std.testing.expect(convV2For(null, 188));
++    try std.testing.expect(!convV2For("0", 188));
++    try std.testing.expect(convV2For("1", 48));
++    try std.testing.expect(!qkvV2For(null, 48));
++    try std.testing.expect(qkvV2For(null, 170));
++    try std.testing.expect(!qkvV2For("0", 188));
++    try std.testing.expect(qkvV2For("1", 48));
++}
+diff --git a/zig/src/families/inkling2/ops_test.zig b/zig/src/families/inkling2/ops_test.zig
+index 147f41b..64429ac 100644
+--- a/zig/src/families/inkling2/ops_test.zig
++++ b/zig/src/families/inkling2/ops_test.zig
+@@ -18,6 +18,7 @@ fn kernels(d: *const cuda.Driver) ops.Kernels {
+     var k: ops.Kernels = undefined;
+     k.mod = .{ .d = d, .handle = null };
+     k.rows_mod = .{ .d = d, .handle = null };
++    k.sms = 48;
+     const info = @typeInfo(ops.Kernels).@"struct";
+     inline for (info.field_names, info.field_types, 1..) |name, ty, i| {
+         if (ty == cuda.Function) @field(k, name) = .{ .d = d, .handle = @ptrFromInt(i) };

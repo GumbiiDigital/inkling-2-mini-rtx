@@ -1,0 +1,90 @@
+From d73ed30c95c0bf5c41c589a3d9cc25d65f0b5b7b Mon Sep 17 00:00:00 2001
+From: Antigravity W3-B <w3b@local>
+Date: Mon, 7 Dec 2026 09:04:08 +0000
+Subject: [PATCH] v6o: fix AUTO_THINK_LANDING artificial answer_max clamp so
+ early-ending thoughts keep full max_tokens headroom (0078)
+
+---
+ zig/src/server/chat.zig | 40 ++++++++++++++++++++++++++++++----------
+ 1 file changed, 30 insertions(+), 10 deletions(-)
+
+diff --git a/zig/src/server/chat.zig b/zig/src/server/chat.zig
+index 57ea536..2533208 100644
+--- a/zig/src/server/chat.zig
++++ b/zig/src/server/chat.zig
+@@ -247,12 +247,8 @@ pub fn prepare(srv: *Server, cx: *Cx, input_in: Input, gone: anytype) Failure!Pr
+         if (budget > 0 and !srv.info.capability(.thinking_budget))
+             return cx.refuse("thinking_budget is not supported by this native engine");
+         const think_off = if (effort) |e| (std.mem.eql(u8, e, "none") or (srv.off_effort != null and std.mem.eql(u8, e, srv.off_effort.?))) else false;
+-        var auto_reserve: u32 = 0;
+         if (budget <= 0 and !think_off and autoThinkLandingOn() and srv.info.capability(.thinking_budget) and srv.think_close.len > 0) {
+-            if (autoThinkLanding(request.max_tokens, autoAnswerReserve())) |auto| {
+-                budget = @intCast(auto.budget);
+-                auto_reserve = auto.reserve;
+-            }
++            _ = applyAutoThinkLanding(&request, &budget, autoAnswerReserve());
+         }
+         if (srv.think_close.len > 0) request.loop_guard = srv.config.loop_guard;
+         request.loop_stop = request.loop_guard and srv.config.loop_stop;
+@@ -305,10 +301,6 @@ pub fn prepare(srv: *Server, cx: *Cx, input_in: Input, gone: anytype) Failure!Pr
+                 if (request.think_end == null) request.think_end = srv.think_close_end;
+             }
+         };
+-        if (auto_reserve > 0 and srv.info.capability(.answer_limit) and request.answer_max == 0) {
+-            request.answer_max = auto_reserve;
+-            if (request.think_end == null) request.think_end = srv.think_close_end;
+-        }
+         if (std.c.getenv("TF_INKLING2_ANSWER_TEMP") != null and srv.think_close_end != null) {
+             const effort_off = if (effort) |e| (std.mem.eql(u8, e, "none") or (srv.off_effort != null and std.mem.eql(u8, e, srv.off_effort.?))) else false;
+             if (!effort_off) {
+@@ -421,7 +413,8 @@ pub const deltaOf = reply_text.deltaOf;
+ pub const AutoLanding = struct { budget: u32, reserve: u32 };
+ 
+ /// TF_INKLING2_AUTO_THINK_LANDING=1: opt-in two-stage soft landing for OpenAI clients sending `max_tokens` without
+-/// `thinking_budget`. Reserves `min(reserve_cfg, max_tokens / 4)` tokens when `max_tokens >= 1024`.
++/// `thinking_budget`. Reserves at least `min(reserve_cfg, max_tokens / 4)` tokens when `max_tokens >= 1024` by
++/// setting `thinking_budget = max_tokens - reserve` without clamping `answer_max` below remaining `max_tokens`.
+ pub fn autoThinkLanding(max_tokens: u32, reserve_cfg: u32) ?AutoLanding {
+     if (max_tokens < 1024) return null;
+     const quarter = max_tokens / 4;
+@@ -429,6 +422,15 @@ pub fn autoThinkLanding(max_tokens: u32, reserve_cfg: u32) ?AutoLanding {
+     return .{ .budget = max_tokens - reserve, .reserve = reserve };
+ }
+ 
++/// Applies `autoThinkLanding` to `budget` while leaving `request.answer_max` untouched (0 = unlimited up to `max_tokens`),
++/// so early-ending thoughts retain full `max_tokens` headroom for answers and tool calls.
++pub fn applyAutoThinkLanding(request: *const api.Request, budget: *i64, reserve_cfg: u32) bool {
++    if (budget.* > 0) return false;
++    const auto = autoThinkLanding(request.max_tokens, reserve_cfg) orelse return false;
++    budget.* = @intCast(auto.budget);
++    return true;
++}
++
+ fn autoThinkLandingOn() bool {
+     const v = std.c.getenv("TF_INKLING2_AUTO_THINK_LANDING") orelse return false;
+     return v[0] == '1';
+@@ -456,3 +458,21 @@ test "autoThinkLanding: clamps reserve to <= max_tokens/4 and requires max_token
+     try std.testing.expectEqual(@as(u32, 4096), autoAnswerReserveFor("0"));
+     try std.testing.expectEqual(@as(u32, 2048), autoAnswerReserveFor(" 2048 "));
+ }
++
++test "applyAutoThinkLanding: sets budget = max_tokens - reserve without clamping answer_max" {
++    const req16k: api.Request = .{ .prompt = &.{}, .max_tokens = 16384 };
++    var budget: i64 = 0;
++    try std.testing.expect(applyAutoThinkLanding(&req16k, &budget, 4096));
++    try std.testing.expectEqual(@as(i64, 12288), budget);
++    try std.testing.expectEqual(@as(u32, 0), req16k.answer_max);
++    // Explicit thinking_budget > 0 is preserved untouched.
++    var explicit: i64 = 6000;
++    try std.testing.expect(!applyAutoThinkLanding(&req16k, &explicit, 4096));
++    try std.testing.expectEqual(@as(i64, 6000), explicit);
++    // Explicit caller answer_max is preserved untouched.
++    const req_am: api.Request = .{ .prompt = &.{}, .max_tokens = 32768, .answer_max = 8192 };
++    var budget32k: i64 = 0;
++    try std.testing.expect(applyAutoThinkLanding(&req_am, &budget32k, 4096));
++    try std.testing.expectEqual(@as(i64, 28672), budget32k);
++    try std.testing.expectEqual(@as(u32, 8192), req_am.answer_max);
++}
+-- 
+2.53.0
+
