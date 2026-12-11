@@ -77,6 +77,8 @@ docker compose up -d
 docker compose logs -f
 ```
 
+> **RTX 5090 32 GB VRAM note:** With `--vision` + DFlash2 + `FULL_KV_BF16=1` (`8.11 GiB` per 262K stream), some host driver / CUDA container combinations (observed on driver `595.99.02` + CUDA `13.3.1` with `18 / 32,607 MiB` idle VRAM) leave `~7.13 GiB` after CUDA context overhead and fail startup with `the CUDA memory budget fits no stream`. Setting `FULL_KV_BF16=0` in `rtx5090/.env` switches full-attention layers to FP8 KV (`~4.19 GiB` per 262K stream, `~24.6 GiB` idle VRAM) and boots cleanly at full 262K context with `--vision` and DFlash2 enabled.
+
 ### Step 2B — Launch on RTX PRO 6000 (96 GB) — Proxy Mode (Default)
 
 Starts **`TensorFold v6p` (`auto`)** internally behind **Unified Proxy `v6.2`**, exposing a single production endpoint at `http://127.0.0.1:8888/v1`:
